@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/stone/tiny-claw-go/internal/engine"
 	"github.com/stone/tiny-claw-go/internal/provider"
@@ -23,7 +24,11 @@ func main() {
 			},
 		},
 	}
-	reply, err := claw.Run(context.Background(), "你好，tiny-claw-go")
+	input := "你好，tiny-claw-go"
+	if len(os.Args) > 1 {
+		input = strings.Join(os.Args[1:], " ")
+	}
+	reply, err := claw.Run(context.Background(), input)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
