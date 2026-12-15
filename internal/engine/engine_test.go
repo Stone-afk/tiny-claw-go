@@ -87,7 +87,7 @@ func TestToolResultReturnsToProvider(t *testing.T) {
 	previousStderr := os.Stderr
 	os.Stderr = stderrWriter
 	defer func() { os.Stderr = previousStderr; stderrReader.Close(); stderrWriter.Close() }()
-	e := NewAgentEngine(model, registry, "/work")
+	e := NewAgentEngine(model, registry, "/work", false)
 	var output bytes.Buffer
 	e.output = &output
 	if err := e.Run(context.Background(), "prompt"); err != nil {
@@ -119,7 +119,7 @@ func TestDirectReplyAndFreshHistory(t *testing.T) {
 	}), registryStub{execute: func(context.Context, schema.ToolCall) schema.ToolResult {
 		t.Fatal("unexpected dispatch")
 		return schema.ToolResult{}
-	}}, "/work")
+	}}, "/work", false)
 	var output bytes.Buffer
 	e.output = &output
 	for i := 0; i < 2; i++ {
@@ -147,7 +147,7 @@ func TestInvalidProviderReplies(t *testing.T) {
 			e := NewAgentEngine(providerFunc(func([]schema.Message, []schema.ToolDefinition) (*schema.Message, error) { return tt.reply, tt.err }), registryStub{execute: func(context.Context, schema.ToolCall) schema.ToolResult {
 				t.Fatal("unexpected dispatch")
 				return schema.ToolResult{}
-			}}, "/work")
+			}}, "/work", false)
 			err := e.Run(context.Background(), "prompt")
 			if err == nil || tt.err != nil && !errors.Is(err, cause) {
 				t.Fatalf("error=%v", err)
@@ -170,7 +170,7 @@ func TestCancellationStopsDispatch(t *testing.T) {
 			executed++
 			cancel()
 			return schema.ToolResult{ToolCallID: c.ID}
-		}}, "/work")
+		}}, "/work", false)
 		err := e.Run(ctx, "prompt")
 		cancel()
 		want := 1
@@ -190,8 +190,111 @@ func TestToolCallLimitStopsExecution(t *testing.T) {
 	}), registryStub{execute: func(_ context.Context, c schema.ToolCall) schema.ToolResult {
 		executed++
 		return schema.ToolResult{ToolCallID: c.ID}
-	}}, "/work")
+	}}, "/work", false)
 	if err := e.Run(context.Background(), "repeat"); err == nil || executed != 8 {
 		t.Fatalf("executed=%d err=%v", executed, err)
+	}
+}
+
+func TestOptionalPlanning(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		enabled bool
+		plan    string
+	}{
+		{"disabled", false, "plan"},
+		{"enabled", true, "plan"},
+		{"empty", true, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			action := schema.Message{Role: schema.RoleAssistant, Content: "working", ToolCalls: []schema.ToolCall{{ID: "A", Name: "echo", Arguments: json.RawMessage(`{"text":"input"}`)}}}
+			plan := schema.Message{Role: schema.RoleAssistant, Content: tt.plan, ToolCallID: "discard", ToolCalls: []schema.ToolCall{{ID: "P", Name: "forbidden"}}}
+			requests, actions, executions, refreshes := 0, 0, 0, 0
+			var want []schema.Message
+			model := providerFunc(func(history []schema.Message, defs []schema.ToolDefinition) (*schema.Message, error) {
+				requests++
+				if requests == 1 {
+					if len(history) != 2 || history[0].Role != schema.RoleSystem || !reflect.DeepEqual(history[1], schema.Message{Role: schema.RoleUser, Content: "input"}) {
+						t.Fatalf("initial history=%#v", history)
+					}
+					want = append([]schema.Message(nil), history...)
+				}
+				if !reflect.DeepEqual(history, want) {
+					t.Fatalf("request %d history=%#v want=%#v", requests, history, want)
+				}
+				if tt.enabled && requests%2 == 1 {
+					if defs != nil {
+						t.Fatalf("Thinking request %d tools=%#v, want nil", requests, defs)
+					}
+					if plan.Content != "" {
+						want = append(want, schema.Message{Role: schema.RoleAssistant, Content: plan.Content})
+					}
+					return &plan, nil
+				}
+				actions++
+				if !reflect.DeepEqual(defs, []schema.ToolDefinition{{Name: "echo", Description: strings.Repeat("round", actions)}}) {
+					t.Fatalf("Action %d tools=%#v", actions, defs)
+				}
+				if actions == 1 {
+					want = append(want, action, schema.Message{Role: schema.RoleUser, Content: "observed", ToolCallID: "A"})
+					return &action, nil
+				}
+				return &schema.Message{Role: schema.RoleAssistant, Content: "done"}, nil
+			})
+			registry := registryStub{
+				definitions: func() []schema.ToolDefinition {
+					refreshes++
+					return []schema.ToolDefinition{{Name: "echo", Description: strings.Repeat("round", refreshes)}}
+				},
+				execute: func(_ context.Context, call schema.ToolCall) schema.ToolResult {
+					executions++
+					if !reflect.DeepEqual(call, action.ToolCalls[0]) {
+						t.Fatalf("unexpected call=%#v", call)
+					}
+					return schema.ToolResult{ToolCallID: call.ID, Output: "observed"}
+				},
+			}
+			e := NewAgentEngine(model, registry, "/work", tt.enabled)
+			var output bytes.Buffer
+			e.output = &output
+			if err := e.Run(context.Background(), "input"); err != nil {
+				t.Fatal(err)
+			}
+			wantRequests := 2
+			if tt.enabled {
+				wantRequests = 4
+			}
+			if requests != wantRequests || actions != 2 || executions != 1 || refreshes != 2 || output.String() != "working\ndone\n" {
+				t.Fatalf("requests=%d actions=%d executions=%d refreshes=%d output=%q", requests, actions, executions, refreshes, output.String())
+			}
+		})
+	}
+}
+
+func TestPlanningStageErrors(t *testing.T) {
+	for _, stage := range []string{"Thinking", "Action"} {
+		t.Run(stage, func(t *testing.T) {
+			cause := errors.New("generation failed")
+			requests, executions := 0, 0
+			e := NewAgentEngine(providerFunc(func(_ []schema.Message, _ []schema.ToolDefinition) (*schema.Message, error) {
+				requests++
+				if stage == "Action" && requests == 1 {
+					return &schema.Message{Role: schema.RoleAssistant, Content: "plan"}, nil
+				}
+				return nil, cause
+			}), registryStub{execute: func(context.Context, schema.ToolCall) schema.ToolResult {
+				executions++
+				return schema.ToolResult{}
+			}}, "/work", true)
+			e.output = io.Discard
+			err := e.Run(context.Background(), "input")
+			wantRequests := 1
+			if stage == "Action" {
+				wantRequests = 2
+			}
+			if !errors.Is(err, cause) || !strings.Contains(err.Error(), stage) || requests != wantRequests || executions != 0 {
+				t.Fatalf("stage=%s err=%v requests=%d executions=%d", stage, err, requests, executions)
+			}
+		})
 	}
 }

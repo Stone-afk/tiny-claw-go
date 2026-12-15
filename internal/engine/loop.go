@@ -15,14 +15,15 @@ import (
 const maxToolCalls = 8
 
 type AgentEngine struct {
-	provider provider.LLMProvider
-	registry tools.Registry
-	WorkDir  string
-	output   io.Writer
+	provider       provider.LLMProvider
+	registry       tools.Registry
+	WorkDir        string
+	EnableThinking bool
+	output         io.Writer
 }
 
-func NewAgentEngine(model provider.LLMProvider, registry tools.Registry, workDir string) *AgentEngine {
-	return &AgentEngine{provider: model, registry: registry, WorkDir: workDir, output: os.Stdout}
+func NewAgentEngine(model provider.LLMProvider, registry tools.Registry, workDir string, enableThinking bool) *AgentEngine {
+	return &AgentEngine{provider: model, registry: registry, WorkDir: workDir, EnableThinking: enableThinking, output: os.Stdout}
 }
 
 func (e *AgentEngine) Run(ctx context.Context, userPrompt string) error {
@@ -37,19 +38,38 @@ func (e *AgentEngine) Run(ctx context.Context, userPrompt string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		logger.Printf("round=%d", round)
-		reply, err := e.provider.Generate(ctx, history, e.registry.GetAvailableTools())
-		if err != nil {
-			return fmt.Errorf("provider: %w", err)
+		stages := []string{"Action"}
+		if e.EnableThinking {
+			stages = []string{"Thinking", "Action"}
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if reply == nil {
-			return fmt.Errorf("provider returned nil reply")
-		}
-		if reply.Role != schema.RoleAssistant {
-			return fmt.Errorf("expected assistant reply, got %q", reply.Role)
+		var reply *schema.Message
+		for _, stage := range stages {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			var definitions []schema.ToolDefinition
+			if stage == "Action" {
+				definitions = e.registry.GetAvailableTools()
+			}
+			logger.Printf("round=%d stage=%s", round, stage)
+			var err error
+			reply, err = e.provider.Generate(ctx, history, definitions)
+			if err != nil {
+				return fmt.Errorf("%s: %w", stage, err)
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if reply == nil {
+				return fmt.Errorf("%s: provider returned nil reply", stage)
+			}
+			if reply.Role != schema.RoleAssistant {
+				return fmt.Errorf("%s: expected assistant reply, got %q", stage, reply.Role)
+			}
+			if stage == "Thinking" && reply.Content != "" {
+				history = append(history, schema.Message{Role: schema.RoleAssistant, Content: reply.Content})
+				logger.Printf("plan=%q", reply.Content)
+			}
 		}
 		history = append(history, *reply)
 		if reply.Content != "" {
