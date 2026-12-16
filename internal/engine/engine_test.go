@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/stone/tiny-claw-go/internal/schema"
+	"github.com/stone/tiny-claw-go/internal/tools"
 )
 
 type providerFunc func([]schema.Message, []schema.ToolDefinition) (*schema.Message, error)
@@ -296,5 +297,65 @@ func TestPlanningStageErrors(t *testing.T) {
 				t.Fatalf("stage=%s err=%v requests=%d executions=%d", stage, err, requests, executions)
 			}
 		})
+	}
+}
+
+func (registryStub) Register(tools.BaseTool) {}
+
+type recordingRegistry struct {
+	tools.Registry
+	results []schema.ToolResult
+}
+
+func (r *recordingRegistry) Execute(ctx context.Context, call schema.ToolCall) schema.ToolResult {
+	result := r.Registry.Execute(ctx, call)
+	r.results = append(r.results, result)
+	return result
+}
+func TestRealDispatchAndBudget(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(dir+"/hello.txt", []byte("ok"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := tools.NewReadFileTool(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	for _, ninth := range []bool{false, true} {
+		r := &recordingRegistry{Registry: tools.NewRegistry()}
+		r.Register(reader)
+		rounds := 0
+		model := providerFunc(func(h []schema.Message, _ []schema.ToolDefinition) (*schema.Message, error) {
+			rounds++
+			if rounds == 1 {
+				calls := []schema.ToolCall{{ID: "F", Name: "missing"}, {ID: "G", Name: "read_file", Arguments: json.RawMessage(`{"path":"hello.txt"}`)}}
+				for _, id := range []string{"3", "4", "5", "6", "7", "8"} {
+					calls = append(calls, schema.ToolCall{ID: id, Name: "read_file", Arguments: json.RawMessage(`{}`)})
+				}
+				return &schema.Message{Role: schema.RoleAssistant, ToolCalls: calls}, nil
+			}
+			if rounds != 2 || len(r.results) != 8 {
+				t.Fatal("dispatch count", rounds, len(r.results))
+			}
+			for i, id := range []string{"F", "G", "3", "4", "5", "6", "7", "8"} {
+				got := r.results[i]
+				msg := h[len(h)-8+i]
+				if got.ToolCallID != id || got.IsError != (id != "G") || got.Output == "" || id == "G" && got.Output != "ok" || msg.Role != schema.RoleUser || msg.ToolCallID != id || msg.Content != got.Output {
+					t.Fatal(got, msg)
+				}
+			}
+			reply := &schema.Message{Role: schema.RoleAssistant, Content: "done"}
+			if ninth {
+				reply.ToolCalls = []schema.ToolCall{{ID: "9", Name: "read_file"}}
+			}
+			return reply, nil
+		})
+		e := NewAgentEngine(model, r, dir, false)
+		e.output = io.Discard
+		err := e.Run(t.Context(), "test")
+		if rounds != 2 || len(r.results) != 8 || (err != nil) != ninth || ninth && !strings.Contains(err.Error(), "limit") {
+			t.Fatal(rounds, len(r.results), err)
+		}
 	}
 }

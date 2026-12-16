@@ -4,16 +4,20 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/stone/tiny-claw-go/internal/schema"
+	"github.com/stone/tiny-claw-go/internal/tools"
 )
 
 func TestCLIInputs(t *testing.T) {
@@ -22,7 +26,8 @@ func TestCLIInputs(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"default", nil, "你好，tiny-claw-go"},
+		{"default", nil, ""},
+		{"spaces", []string{"", ""}, " "}, {"path", []string{"hello.txt"}, "hello.txt"},
 		{"multiple", []string{"你好", "tiny-claw-go"}, "你好 tiny-claw-go"},
 		{"empty", []string{""}, ""},
 		{"quotes", []string{`a "quote"`, "line\nbreak"}, "a \"quote\" line\nbreak"},
@@ -40,7 +45,13 @@ func TestCLIInputs(t *testing.T) {
 			if tt.want != "" {
 				want += tt.want + "\n"
 			}
-			if stdout.String() != want {
+			markerCall := `tool_call_id="echo-1" name="echo" is_error=false`
+			if tt.args == nil {
+				markerCall = `tool_call_id="read-1" name="read_file" is_error=false`
+				if !demoOutput.MatchString(stdout.String()) {
+					t.Fatal("missing demo result")
+				}
+			} else if stdout.String() != want {
 				t.Fatalf("stdout=%q want=%q", stdout.String(), want)
 			}
 			for _, marker := range []string{"stage=Thinking", "stage=Action", `plan="`} {
@@ -48,7 +59,7 @@ func TestCLIInputs(t *testing.T) {
 					t.Fatalf("marker=%q stderr=%q", marker, stderr.String())
 				}
 			}
-			if strings.Count(stderr.String(), `tool_call_id="echo-1" name="echo" is_error=false`) != 1 || !strings.Contains(stderr.String(), "round=2") || !strings.Contains(stderr.String(), "task complete") {
+			if strings.Count(stderr.String(), markerCall) != 1 || !strings.Contains(stderr.String(), "round=2") || !strings.Contains(stderr.String(), "task complete") {
 				t.Fatalf("stderr=%q", stderr.String())
 			}
 		})
@@ -58,7 +69,7 @@ func TestCLIInputs(t *testing.T) {
 func TestMockUsesObservation(t *testing.T) {
 	model := mockProvider{}
 	history := []schema.Message{{Role: schema.RoleUser, Content: `a "quote"`}}
-	defs := (mockRegistry{}).GetAvailableTools()
+	defs := echoRegistry().GetAvailableTools()
 	plan, err := model.Generate(context.Background(), history, nil)
 	if err != nil || plan == nil || plan.Role != schema.RoleAssistant || plan.Content == "" || len(plan.ToolCalls) != 0 || plan.ToolCallID != "" {
 		t.Fatalf("plan=%#v err=%v", plan, err)
@@ -68,7 +79,7 @@ func TestMockUsesObservation(t *testing.T) {
 	if err != nil || len(reply.ToolCalls) != 1 {
 		t.Fatalf("reply=%#v err=%v", reply, err)
 	}
-	result := (mockRegistry{}).Execute(context.Background(), reply.ToolCalls[0])
+	result := echoRegistry().Execute(context.Background(), reply.ToolCalls[0])
 	if result.IsError || result.Output != `a "quote"` || result.ToolCallID != reply.ToolCalls[0].ID {
 		t.Fatalf("result=%#v", result)
 	}
@@ -87,18 +98,18 @@ func TestMockUsesObservation(t *testing.T) {
 	}
 }
 
-func TestMockRegistryErrors(t *testing.T) {
+func TestEchoRegistryErrors(t *testing.T) {
 	for _, tt := range []struct{ name, args string }{
 		{"missing", `{"text":"x"}`}, {"echo", `{`}, {"echo", `{"text":42}`}, {"echo", `{}`}, {"echo", `null`}, {"echo", `{"text":null}`},
 	} {
-		result := (mockRegistry{}).Execute(context.Background(), schema.ToolCall{ID: "A", Name: tt.name, Arguments: json.RawMessage(tt.args)})
+		result := echoRegistry().Execute(context.Background(), schema.ToolCall{ID: "A", Name: tt.name, Arguments: json.RawMessage(tt.args)})
 		if !result.IsError || result.ToolCallID != "A" || result.Output == "" {
 			t.Fatalf("call=%#v result=%#v", tt, result)
 		}
 	}
 }
 
-func TestMockRegistryRequiresExactTextKey(t *testing.T) {
+func TestEchoRegistryRequiresExactTextKey(t *testing.T) {
 	for _, tt := range []struct {
 		args, output string
 		failed       bool
@@ -112,7 +123,7 @@ func TestMockRegistryRequiresExactTextKey(t *testing.T) {
 		{`{"text":"actual","extra":1e400}`, "actual", false},
 	} {
 		t.Run(tt.args, func(t *testing.T) {
-			result := (mockRegistry{}).Execute(context.Background(), schema.ToolCall{ID: "case", Name: "echo", Arguments: json.RawMessage(tt.args)})
+			result := echoRegistry().Execute(context.Background(), schema.ToolCall{ID: "case", Name: "echo", Arguments: json.RawMessage(tt.args)})
 			if result.ToolCallID != "case" || result.IsError != tt.failed || !tt.failed && result.Output != tt.output {
 				t.Fatalf("result=%#v", result)
 			}
@@ -161,7 +172,7 @@ func TestCLIConfiguration(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests++; http.Error(w, "unexpected", 400) }))
 	defer server.Close()
 	for _, tt := range []struct{ protocol, config, want string }{
-		{"", "LLM_API_KEY: fake-key", ""},
+		{"", "LLM_API_KEY: fake-key", ""}, {"", "LLM_API_KEY: [fake-key", ""},
 		{"unknown", "", "LLM_PROTOCOL"},
 		{"openai", "", "config.local.yaml"},
 		{"anthropic", "LLM_API_KEY: '  '", "LLM_API_KEY"},
@@ -173,7 +184,7 @@ func TestCLIConfiguration(t *testing.T) {
 				t.Fatal("credential leaked")
 			}
 			if tt.want == "" {
-				if err != nil || out != "tiny-claw-go 启动\n你好，tiny-claw-go\n" || strings.Count(logs, "stage=Thinking") != 2 {
+				if err != nil || !demoOutput.MatchString(out) || strings.Count(logs, "stage=Thinking") != 2 {
 					t.Fatalf("offline result err=%v", err)
 				}
 			} else if err == nil || !strings.Contains(logs, tt.want) {
@@ -312,6 +323,272 @@ func TestLLMDefaults(t *testing.T) {
 		}
 		if err != nil || config.apiKey != "fake-key" || config.baseURL != want || config.model != "deepseek-flash" || config.protocol != protocol {
 			t.Fatal("incorrect offline configuration defaults")
+		}
+	}
+}
+
+func echoRegistry() tools.Registry {
+	r := tools.NewRegistry()
+	r.Register(echoTool{})
+	return r
+}
+
+func TestWeatherArguments(t *testing.T) {
+	r := tools.NewRegistry()
+	r.Register(weatherTool{})
+	for _, s := range []string{`{}`, `{"city":null}`, `{"CITY":"x"}`, `{"city":" "}`, `{"city":1}`} {
+		if !r.Execute(t.Context(), schema.ToolCall{Name: "get_weather", Arguments: json.RawMessage(s)}).IsError {
+			t.Fatal(s)
+		}
+	}
+	if got := r.Execute(t.Context(), schema.ToolCall{Name: "get_weather", Arguments: json.RawMessage(`{"city":" x ","extra":1e400}`)}); got.Output != " x （模拟）：晴，25°C" {
+		t.Fatal(got)
+	}
+}
+
+var demoOutput = regexp.MustCompile("^tiny-claw-go 启动\nhello-[0-9a-f]{32}\n$")
+
+func TestReadObservation(t *testing.T) {
+	model := mockProvider{}
+	defs := []schema.ToolDefinition{{Name: "read_file"}}
+	old := schema.Message{Role: schema.RoleUser, ToolCallID: "read-1", Content: "OLD"}
+	h := []schema.Message{{Role: schema.RoleUser, Content: "prompt"}, old}
+	first, err := model.Generate(t.Context(), h, defs)
+	if err != nil || len(first.ToolCalls) != 1 {
+		t.Fatal(first, err)
+	}
+	call := first.ToolCalls[0]
+	if call.ID != "read-1" || call.Name != "read_file" || string(call.Arguments) != `{"path":"hello.txt"}` {
+		t.Fatal(call)
+	}
+	h = append(h, *first)
+	missing := model
+	if _, err := missing.Generate(t.Context(), h, defs); err == nil {
+		t.Fatal("accepted stale observation")
+	}
+	h = append(h, schema.Message{Role: schema.RoleUser, ToolCallID: call.ID, Content: "CHANGED"}, schema.Message{Role: schema.RoleUser, ToolCallID: "other", Content: "DECOY"})
+	final, err := model.Generate(t.Context(), h, defs)
+	if err != nil || final.Content != "CHANGED" {
+		t.Fatal(final, err)
+	}
+}
+
+type failingSample struct {
+	io.WriteCloser
+	stage string
+}
+
+func (f failingSample) Write(p []byte) (int, error) {
+	if f.stage == "write" {
+		return 0, errors.New("private")
+	}
+	return f.WriteCloser.Write(p)
+}
+
+func (f failingSample) Close() error {
+	err := f.WriteCloser.Close()
+	if f.stage == "close" {
+		return errors.New("private")
+	}
+	return err
+}
+
+func TestDemoLifecycle(t *testing.T) {
+	seen := map[string]bool{}
+	for _, stage := range []string{"mkdir", "create", "write", "close", "open", "cancel", "cleanup", "success", "retry"} {
+		t.Run(stage, func(t *testing.T) {
+			ops := demoFiles()
+			parent := t.TempDir()
+			fault := errors.New("private")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if stage == "cancel" {
+				cancel()
+			}
+			ops.mkdir = func() (string, error) {
+				if stage == "mkdir" {
+					return "", fault
+				}
+				return os.MkdirTemp(parent, "demo-")
+			}
+			create := ops.create
+			ops.create = func(path string) (io.WriteCloser, error) {
+				if stage == "create" {
+					return nil, fault
+				}
+				f, err := create(path)
+				return failingSample{f, stage}, err
+			}
+			var tool *tools.ReadFileTool
+			var written string
+			ops.open = func(dir string) (*tools.ReadFileTool, error) {
+				if stage == "open" {
+					return nil, fault
+				}
+				path := filepath.Join(dir, "hello.txt")
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				info, err := os.Stat(path)
+				if err != nil || info.Mode().Perm() != 0600 {
+					t.Fatal("mode")
+				}
+				written = string(data)
+				if seen[written] || !demoOutput.MatchString("tiny-claw-go 启动\n"+written+"\n") {
+					t.Fatal("marker")
+				}
+				seen[written] = true
+				tool, err = tools.NewReadFileTool(dir)
+				return tool, err
+			}
+			ops.remove = func(dir string) error {
+				if tool != nil {
+					if _, err := tool.Execute(t.Context(), json.RawMessage(`{"path":"hello.txt"}`)); err == nil {
+						t.Fatal("root still open")
+					}
+				}
+				err := os.RemoveAll(dir)
+				if stage == "cleanup" {
+					return fault
+				}
+				return err
+			}
+			runs := 0
+			err := withDemo(ops, func(dir string, r tools.Registry) error {
+				runs++
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				got := r.Execute(ctx, schema.ToolCall{ID: "read-1", Name: "read_file", Arguments: json.RawMessage(`{"path":"hello.txt"}`)})
+				if got.IsError || got.Output != written || got.ToolCallID != "read-1" {
+					t.Fatal("sample mismatch")
+				}
+				return nil
+			})
+			ok := stage == "success" || stage == "retry"
+			if (err == nil) != ok || err != nil && strings.Contains(err.Error(), "private") || runs != 0 && tool == nil || tool != nil && runs != 1 {
+				t.Fatal(err, runs)
+			}
+			entries, err := os.ReadDir(parent)
+			if err != nil || len(entries) != 0 {
+				t.Fatal("residue")
+			}
+		})
+	}
+}
+
+func TestWeatherBatch(t *testing.T) {
+	binary := buildTestCLI(t)
+	for _, protocol := range []string{"openai", "anthropic"} {
+		for _, bad := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/missingID=%t", protocol, bad), func(t *testing.T) {
+				dir := t.TempDir()
+				for file, value := range map[string]string{"hello.txt": "FORBIDDEN", "config.local.yaml": "LLM_API_KEY: fake-key"} {
+					if err := os.WriteFile(filepath.Join(dir, file), []byte(value), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				requests := 0
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests++
+					raw, err := io.ReadAll(r.Body)
+					if err != nil || bytes.Contains(raw, []byte("FORBIDDEN")) || bytes.Contains(raw, []byte("fake-key")) {
+						t.Error("unsafe request")
+					}
+					var body struct {
+						Messages []map[string]any
+						Thinking struct{ Type string }
+					}
+					if json.Unmarshal(raw, &body) != nil || body.Thinking.Type != "disabled" {
+						t.Error("invalid request")
+					}
+					w.Header().Set("Content-Type", "application/json")
+					if requests == 1 {
+						id := "G"
+						if bad {
+							id = ""
+						}
+						if protocol == "openai" {
+							fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"F","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"hello.txt\"}"}},{"id":%q,"type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"北京\"}"}}]}}]}`, id)
+						} else {
+							fmt.Fprintf(w, `{"role":"assistant","content":[{"type":"tool_use","id":"F","name":"read_file","input":{"path":"hello.txt"}},{"type":"tool_use","id":%q,"name":"get_weather","input":{"city":"北京"}}]}`, id)
+						}
+						return
+					}
+					msgs := body.Messages
+					last := msgs[len(msgs)-1]
+					if protocol == "openai" {
+						prev := msgs[len(msgs)-2]
+						if prev["role"] != "tool" || last["role"] != "tool" || prev["tool_call_id"] != "F" || last["tool_call_id"] != "G" || prev["content"] != "unknown tool" || last["content"] != "北京（模拟）：晴，25°C" {
+							t.Error("wrong tool messages")
+						}
+						fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+					} else {
+						blocks := last["content"].([]any)
+						if last["role"] != "user" || len(blocks) != 2 {
+							t.Error("wrong grouping")
+							return
+						}
+						for i, id := range []string{"F", "G"} {
+							b := blocks[i].(map[string]any)
+							if b["type"] != "tool_result" || b["tool_use_id"] != id || b["content"].([]any)[0].(map[string]any)["text"] != []string{"unknown tool", "北京（模拟）：晴，25°C"}[i] {
+								t.Error("wrong observation")
+							}
+						}
+						fmt.Fprint(w, `{"role":"assistant","content":[{"type":"text","text":"ok"}]}`)
+					}
+				}))
+				cmd := exec.Command(binary)
+				cmd.Dir = dir
+				cmd.Env = append(cliTestEnv(), "LLM_PROTOCOL="+protocol, "LLM_BASE_URL="+server.URL)
+				out, err := cmd.CombinedOutput()
+				server.Close()
+				logs := string(out)
+				if strings.Contains(logs, "FORBIDDEN") || strings.Contains(logs, "fake-key") {
+					t.Fatal("leak")
+				}
+				if bad {
+					if err == nil || requests != 1 || strings.Contains(logs, "tool_call_id=") {
+						t.Fatal("invalid batch dispatched")
+					}
+				} else if err != nil || requests != 2 || !strings.Contains(logs, `tool_call_id="F" name="read_file" is_error=true`) || !strings.Contains(logs, `tool_call_id="G" name="get_weather" is_error=false`) {
+					t.Fatal("batch failed", err, requests)
+				}
+			})
+		}
+	}
+}
+
+func TestDemoCreationFailure(t *testing.T) {
+	binary := buildTestCLI(t)
+	dir := t.TempDir()
+	out, logs, err := runTestCLI(t, binary, "", []string{"TMPDIR=" + filepath.Join(dir, "missing")})
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 || out != "tiny-claw-go 启动\n" || strings.Contains(logs, dir) || strings.Contains(logs, "stage=") || !strings.Contains(logs, "cannot create demo workspace") {
+		t.Fatal("unexpected initialization result", err)
+	}
+	for _, args := range [][]string{nil, {"hello.txt"}, {""}} {
+		out, logs, err = runTestCLI(t, binary, "invalid: [", []string{"TMPDIR=" + dir, "LLM_PROTOCOL="}, args...)
+		if err != nil || strings.Count(logs, "stage=Action") != 2 || strings.Count(logs, "stage=Thinking") != 2 {
+			t.Fatal("offline retry", err)
+		}
+		if len(args) == 0 {
+			if !demoOutput.MatchString(out) {
+				t.Fatal("missing marker")
+			}
+		} else {
+			want := "tiny-claw-go 启动\n"
+			if args[0] != "" {
+				want += args[0] + "\n"
+			}
+			if !strings.Contains(logs, `name="echo"`) || out != want {
+				t.Fatal("wrong echo")
+			}
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 0 {
+			t.Fatal("workspace retained")
 		}
 	}
 }

@@ -2,9 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/stone/tiny-claw-go/internal/engine"
@@ -14,71 +18,105 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-type mockProvider struct{ actions int }
+type mockProvider struct {
+	actions int
+	call    schema.ToolCall
+	start   int
+}
 
-func (m *mockProvider) Generate(_ context.Context, history []schema.Message, availableTools []schema.ToolDefinition) (*schema.Message, error) {
-	if len(availableTools) == 0 {
-		plan := "先回显输入"
+func (m *mockProvider) Generate(_ context.Context, history []schema.Message, defs []schema.ToolDefinition) (*schema.Message, error) {
+	reply := &schema.Message{Role: schema.RoleAssistant}
+	if len(defs) == 0 {
+		reply.Content = "使用工具获取结果"
 		if m.actions > 0 {
-			plan = "根据回显结果回答"
+			reply.Content = "根据工具结果回答"
 		}
-		return &schema.Message{Role: schema.RoleAssistant, Content: plan}, nil
+		return reply, nil
 	}
 	m.actions++
-	for i := len(history) - 1; i >= 0; i-- {
-		message := history[i]
-		if message.Role != schema.RoleUser {
-			continue
-		}
-		if m.actions > 1 {
-			if message.ToolCallID == "echo-1" {
-				return &schema.Message{Role: schema.RoleAssistant, Content: message.Content}, nil
+	if m.actions == 1 {
+		m.start = len(history)
+		if defs[0].Name == "read_file" {
+			m.call = schema.ToolCall{ID: "read-1", Name: "read_file", Arguments: json.RawMessage(`{"path":"hello.txt"}`)}
+		} else {
+			for i := len(history) - 1; i >= 0; i-- {
+				msg := history[i]
+				if msg.Role == schema.RoleUser && msg.ToolCallID == "" {
+					args, err := json.Marshal(map[string]string{"text": msg.Content})
+					if err != nil {
+						return nil, err
+					}
+					m.call = schema.ToolCall{ID: "echo-1", Name: "echo", Arguments: args}
+					break
+				}
 			}
-			continue
+			if m.call.ID == "" {
+				return nil, errors.New("mock provider requires a user message")
+			}
 		}
-		if message.ToolCallID != "" {
-			continue
-		}
-		arguments, err := json.Marshal(map[string]string{"text": message.Content})
-		if err != nil {
-			return nil, fmt.Errorf("encode echo arguments: %w", err)
-		}
-		return &schema.Message{Role: schema.RoleAssistant, ToolCalls: []schema.ToolCall{{ID: "echo-1", Name: "echo", Arguments: arguments}}}, nil
+		reply.ToolCalls = []schema.ToolCall{m.call}
+		return reply, nil
 	}
-	return nil, fmt.Errorf("mock provider requires a user message")
+	// Ignore observations from before this action, even if the ID is reused.
+	if m.start >= len(history) {
+		return nil, errors.New("missing tool action")
+	}
+	action := history[m.start]
+	if action.Role != schema.RoleAssistant || len(action.ToolCalls) != 1 {
+		return nil, errors.New("missing tool action")
+	}
+	call := action.ToolCalls[0]
+	if call.ID != m.call.ID || call.Name != m.call.Name {
+		return nil, errors.New("unexpected tool action")
+	}
+	for _, msg := range history[m.start+1:] {
+		if msg.Role == schema.RoleUser && msg.ToolCallID == call.ID {
+			reply.Content = msg.Content
+			return reply, nil
+		}
+	}
+	return nil, errors.New("missing tool observation")
 }
 
-type mockRegistry struct{}
-
-func (mockRegistry) GetAvailableTools() []schema.ToolDefinition {
-	return []schema.ToolDefinition{{Name: "echo", Description: "返回输入的文本", InputSchema: map[string]any{
-		"type":       "object",
-		"properties": map[string]any{"text": map[string]any{"type": "string"}},
-		"required":   []string{"text"},
-	}}}
+func stringArgument(raw json.RawMessage, key string) (string, error) {
+	var args map[string]json.RawMessage
+	var value *string
+	if json.Unmarshal(raw, &args) != nil || json.Unmarshal(args[key], &value) != nil || value == nil {
+		return "", fmt.Errorf("expected string %s", key)
+	}
+	return *value, nil
 }
 
-func (mockRegistry) Execute(_ context.Context, call schema.ToolCall) schema.ToolResult {
-	result := schema.ToolResult{ToolCallID: call.ID}
-	if call.Name != "echo" {
-		result.Output = fmt.Sprintf("unknown tool %q", call.Name)
-		result.IsError = true
-		return result
+func stringSchema(key string) map[string]any {
+	return map[string]any{"type": "object", "properties": map[string]any{key: map[string]any{"type": "string"}}, "required": []string{key}}
+}
+
+type echoTool struct{}
+
+func (echoTool) Name() string { return "echo" }
+
+func (e echoTool) Definition() schema.ToolDefinition {
+	return schema.ToolDefinition{Name: e.Name(), Description: "返回输入的文本", InputSchema: stringSchema("text")}
+}
+
+func (echoTool) Execute(_ context.Context, raw json.RawMessage) (string, error) {
+	return stringArgument(raw, "text")
+}
+
+type weatherTool struct{}
+
+func (weatherTool) Name() string { return "get_weather" }
+
+func (w weatherTool) Definition() schema.ToolDefinition {
+	return schema.ToolDefinition{Name: w.Name(), Description: "返回城市的模拟天气", InputSchema: stringSchema("city")}
+}
+
+func (weatherTool) Execute(_ context.Context, raw json.RawMessage) (string, error) {
+	city, err := stringArgument(raw, "city")
+	if err != nil || strings.TrimSpace(city) == "" {
+		return "", fmt.Errorf("missing city")
 	}
-	var arguments map[string]json.RawMessage
-	if err := json.Unmarshal(call.Arguments, &arguments); err != nil {
-		result.Output = fmt.Sprintf("invalid echo arguments: %v", err)
-		result.IsError = true
-		return result
-	}
-	var text *string
-	if err := json.Unmarshal(arguments["text"], &text); err != nil || text == nil {
-		result.Output = "echo requires a text string"
-		result.IsError = true
-		return result
-	}
-	result.Output = *text
-	return result
+	return city + "（模拟）：晴，25°C", nil
 }
 
 type llmConfig struct{ protocol, apiKey, baseURL, model string }
@@ -121,62 +159,98 @@ func loadLLMConfig() (llmConfig, error) {
 	return config, nil
 }
 
-type weatherRegistry struct{}
-
-func (weatherRegistry) GetAvailableTools() []schema.ToolDefinition {
-	return []schema.ToolDefinition{{Name: "get_weather", Description: "返回城市的模拟天气", InputSchema: map[string]any{
-		"type": "object", "properties": map[string]any{"city": map[string]any{"type": "string"}}, "required": []string{"city"},
-	}}}
+// Keep filesystem operations local to one run so failures can be exercised
+// without changing process-wide state.
+type demoFS struct {
+	mkdir  func() (string, error)
+	create func(string) (io.WriteCloser, error)
+	open   func(string) (*tools.ReadFileTool, error)
+	remove func(string) error
 }
 
-func (weatherRegistry) Execute(_ context.Context, call schema.ToolCall) schema.ToolResult {
-	result := schema.ToolResult{ToolCallID: call.ID, IsError: true, Output: "get_weather requires a nonempty city string"}
-	if call.Name != "get_weather" {
-		result.Output = "unknown weather tool"
-		return result
+func demoFiles() demoFS {
+	return demoFS{
+		mkdir: func() (string, error) { return os.MkdirTemp("", "tiny-claw-") },
+		create: func(path string) (io.WriteCloser, error) {
+			return os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		},
+		open:   tools.NewReadFileTool,
+		remove: os.RemoveAll,
 	}
-	var arguments map[string]json.RawMessage
-	if err := json.Unmarshal(call.Arguments, &arguments); err != nil {
-		return result
+}
+
+func withDemo(fs demoFS, run func(string, tools.Registry) error) (err error) {
+	dir, err := fs.mkdir()
+	if err != nil {
+		return errors.New("cannot create demo workspace")
 	}
-	var city string
-	if err := json.Unmarshal(arguments["city"], &city); err != nil || strings.TrimSpace(city) == "" {
-		return result
+	defer func() {
+		if fs.remove(dir) != nil {
+			err = errors.Join(err, errors.New("cannot remove demo workspace"))
+		}
+	}()
+	f, err := fs.create(filepath.Join(dir, "hello.txt"))
+	if err != nil {
+		return errors.New("cannot create sample")
 	}
-	result.Output = fmt.Sprintf("%s（模拟）：晴，25°C", city)
-	result.IsError = false
-	return result
+	var marker [16]byte
+	rand.Read(marker[:])
+	_, writeErr := fmt.Fprintf(f, "hello-%x", marker)
+	if closeErr := f.Close(); writeErr != nil || closeErr != nil {
+		return errors.New("cannot save sample")
+	}
+	reader, err := fs.open(dir)
+	if err != nil {
+		return errors.New("cannot open demo workspace")
+	}
+	defer func() {
+		if reader.Close() != nil {
+			err = errors.Join(err, errors.New("cannot close demo workspace"))
+		}
+	}()
+	registry := tools.NewRegistry()
+	registry.Register(reader)
+	return run(dir, registry)
+}
+
+func run(ctx context.Context, args []string) error {
+	config, err := loadLLMConfig()
+	if err != nil {
+		return err
+	}
+	if config.protocol == "" && len(args) == 0 {
+		return withDemo(demoFiles(), func(dir string, r tools.Registry) error {
+			return engine.NewAgentEngine(&mockProvider{}, r, dir, true).Run(ctx, "读取 hello.txt 并返回内容")
+		})
+	}
+	dir, err := os.Getwd()
+	if err != nil {
+		return errors.New("cannot locate working directory")
+	}
+	input := strings.Join(args, " ")
+	registry := tools.NewRegistry()
+	var model provider.LLMProvider
+	switch config.protocol {
+	case "":
+		registry.Register(echoTool{})
+		model = &mockProvider{}
+	case "openai":
+		model = provider.NewOpenAIProvider(config.apiKey, config.baseURL, config.model)
+	case "anthropic":
+		model = provider.NewAnthropicProvider(config.apiKey, config.baseURL, config.model)
+	}
+	if config.protocol != "" {
+		registry.Register(weatherTool{})
+		if len(args) == 0 {
+			input = "北京今天天气怎么样，适合跑步吗？"
+		}
+	}
+	return engine.NewAgentEngine(model, registry, dir, config.protocol == "").Run(ctx, input)
 }
 
 func main() {
 	fmt.Println("tiny-claw-go 启动")
-	workDir, err := os.Getwd()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-	config, err := loadLLMConfig()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-	var model provider.LLMProvider = &mockProvider{}
-	var registry tools.Registry = mockRegistry{}
-	input := "你好，tiny-claw-go"
-	if config.protocol != "" {
-		registry = weatherRegistry{}
-		input = "北京今天天气怎么样，适合跑步吗？"
-		if config.protocol == "openai" {
-			model = provider.NewOpenAIProvider(config.apiKey, config.baseURL, config.model)
-		} else {
-			model = provider.NewAnthropicProvider(config.apiKey, config.baseURL, config.model)
-		}
-	}
-	if len(os.Args) > 1 {
-		input = strings.Join(os.Args[1:], " ")
-	}
-	claw := engine.NewAgentEngine(model, registry, workDir, config.protocol == "")
-	if err := claw.Run(context.Background(), input); err != nil {
+	if err := run(context.Background(), os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
