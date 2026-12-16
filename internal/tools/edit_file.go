@@ -106,7 +106,7 @@ func (t *EditFileTool) replace(ctx context.Context, name string, before os.FileI
 	}()
 	n, err := f.WriteString(data)
 	if err == nil && n == len(data) {
-		err = f.Chmod(before.Mode().Perm())
+		err = restoreEditMode(f, before)
 	}
 	if closeErr := f.Close(); err != nil || n != len(data) || closeErr != nil {
 		return errEdit
@@ -122,6 +122,29 @@ func (t *EditFileTool) replace(ctx context.Context, name string, before os.FileI
 		return errEdit
 	}
 	committed = true
+	return nil
+}
+
+func restoreEditMode(f *os.File, before os.FileInfo) error {
+	// Never transfer set-ID bits to a different owner or group.
+	if before.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
+		tmp, err := f.Stat()
+		if err != nil {
+			return errEdit
+		}
+		src, dst := before.Sys().(*syscall.Stat_t), tmp.Sys().(*syscall.Stat_t)
+		if src.Uid != dst.Uid || src.Gid != dst.Gid {
+			return errEdit
+		}
+	}
+	// A filesystem can silently clear special bits even when Chmod succeeds.
+	if err := f.Chmod(before.Mode()); err != nil {
+		return errEdit
+	}
+	info, err := f.Stat()
+	if err != nil || info.Mode() != before.Mode() {
+		return errEdit
+	}
 	return nil
 }
 

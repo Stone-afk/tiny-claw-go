@@ -38,7 +38,7 @@ func checkDisk(t *testing.T, path, want string, mode os.FileMode) {
 		t.Fatalf("disk %q, want %q, err %v", got, want, err)
 	}
 	info, err := os.Stat(path)
-	if err != nil || info.Mode().Perm() != mode {
+	if err != nil || info.Mode() != mode {
 		t.Fatalf("mode mismatch %v %v", info, err)
 	}
 }
@@ -233,4 +233,27 @@ func TestEditFaults(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEditPreservesSpecialModeBits(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file")
+	if err := os.WriteFile(file, []byte("before"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const mode = 0750 | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+	if err := os.Chmod(file, mode); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Mode() != mode {
+		t.Logf("filesystem retained %v of %v", before.Mode(), mode)
+	}
+	if _, err := editor(t, dir).Execute(t.Context(), editArgs("file", "before", "after")); err != nil {
+		t.Fatal(err)
+	}
+	checkDisk(t, file, "after", before.Mode())
 }
