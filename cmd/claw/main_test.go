@@ -46,21 +46,21 @@ func TestCLIInputs(t *testing.T) {
 			if tt.want != "" {
 				want += tt.want + "\n"
 			}
-			markerCall := `tool_call_id="echo-1" name="echo" is_error=false`
+			markerCall, count := `开始 "echo"`, 1
 			if tt.args == nil {
-				markerCall = `tool_call_id="read-1" name="read_file" is_error=false`
+				markerCall, count = `开始 "read_file"`, 3
 				if !demoOutput.MatchString(stdout.String()) {
 					t.Fatal("missing demo result")
 				}
 			} else if stdout.String() != want {
 				t.Fatalf("stdout=%q want=%q", stdout.String(), want)
 			}
-			for _, marker := range []string{"stage=Thinking", "stage=Action", `plan="`} {
+			for _, marker := range []string{"stage=Thinking", "stage=Action", "正在规划"} {
 				if strings.Count(stderr.String(), marker) != 2 {
 					t.Fatalf("marker=%q stderr=%q", marker, stderr.String())
 				}
 			}
-			if strings.Count(stderr.String(), markerCall) != 1 || !strings.Contains(stderr.String(), "round=2") || !strings.Contains(stderr.String(), "task complete") {
+			if strings.Count(stderr.String(), markerCall) != count || !strings.Contains(stderr.String(), "tool_seq=1 is_error=false") || !strings.Contains(stderr.String(), "round=2") || !strings.Contains(stderr.String(), "task complete") {
 				t.Fatalf("stderr=%q", stderr.String())
 			}
 		})
@@ -293,7 +293,7 @@ func TestCLIWeatherProtocols(t *testing.T) {
 				}))
 				defer server.Close()
 				out, logs, err := runTestCLI(t, binary, "LLM_API_KEY: fake-key", []string{"LLM_PROTOCOL=" + protocol, "LLM_BASE_URL=" + server.URL + "/override", "LLM_MODEL=custom-model"}, tt.args...)
-				actions, thinking, executions := strings.Count(logs, "stage=Action"), strings.Count(logs, "stage=Thinking"), strings.Count(logs, `tool_call_id="weather-1"`)
+				actions, thinking, executions := strings.Count(logs, "stage=Action"), strings.Count(logs, "stage=Thinking"), strings.Count(logs, `tool_seq=1`)
 				if strings.Contains(out+logs, "fake-key") {
 					t.Fatal("credential leaked")
 				}
@@ -583,10 +583,10 @@ func testWeatherBatch(t *testing.T, demo string) {
 					t.Fatal("leak")
 				}
 				if bad {
-					if err == nil || requests != 1 || strings.Contains(logs, "tool_call_id=") {
+					if err == nil || requests != 1 || strings.Contains(logs, "tool_seq=") {
 						t.Fatal("invalid batch dispatched")
 					}
-				} else if err != nil || requests != 2 || !strings.Contains(logs, `tool_call_id="F" name="read_file" is_error=true`) || !strings.Contains(logs, `tool_call_id="G" name="get_weather" is_error=false`) {
+				} else if err != nil || requests != 2 || !strings.Contains(logs, `tool_seq=1 is_error=true`) || !strings.Contains(logs, `tool_seq=4 is_error=false`) || strings.Count(logs, `开始 "未知工具"`) != 3 || !strings.Contains(logs, `开始 "get_weather"`) {
 					t.Fatal("batch failed", err, requests)
 				}
 			})
@@ -616,7 +616,7 @@ func TestDemoCreationFailure(t *testing.T) {
 			if args[0] != "" {
 				want += args[0] + "\n"
 			}
-			if !strings.Contains(logs, `name="echo"`) || out != want {
+			if !strings.Contains(logs, `开始 "echo"`) || out != want {
 				t.Fatal("wrong echo")
 			}
 		}

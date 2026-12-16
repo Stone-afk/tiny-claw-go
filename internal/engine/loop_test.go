@@ -71,7 +71,7 @@ func TestActionBatch(t *testing.T) {
 					return &schema.Message{Role: schema.RoleAssistant}, nil
 				})
 				done := make(chan error, 1)
-				go func() { done <- NewAgentEngine(model, registry, "", false).Run(ctx, "prompt") }()
+				go func() { done <- NewAgentEngine(model, registry, "", false).Run(ctx, "prompt", nil) }()
 				synctest.Wait()
 				if tc.parallel {
 					seen := map[string]bool{}
@@ -149,7 +149,7 @@ func TestBatchExit(t *testing.T) {
 					return schema.ToolResult{}
 				}}
 				done := make(chan error, 1)
-				go func() { done <- NewAgentEngine(model, registry, "", false).Run(ctx, "prompt") }()
+				go func() { done <- NewAgentEngine(model, registry, "", false).Run(ctx, "prompt", nil) }()
 				synctest.Wait()
 				if len(started) != tc.count {
 					t.Fatalf("started %d, want %d", len(started), tc.count)

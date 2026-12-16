@@ -90,8 +90,7 @@ func TestToolResultReturnsToProvider(t *testing.T) {
 	defer func() { os.Stderr = previousStderr; stderrReader.Close(); stderrWriter.Close() }()
 	e := NewAgentEngine(model, registry, "/work", false)
 	var output bytes.Buffer
-	e.output = &output
-	if err := e.Run(context.Background(), "prompt"); err != nil {
+	if err := e.Run(context.Background(), "prompt", &messageRecorder{&output}); err != nil {
 		t.Fatal(err)
 	}
 	stderrWriter.Close()
@@ -99,7 +98,7 @@ func TestToolResultReturnsToProvider(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`work_dir="/work"`, "round=1", "round=2", `tool_call_id="A" name="echo" is_error=true`, `tool_call_id="B" name="echo" is_error=false`, "task complete"} {
+	for _, want := range []string{`work_dir="/work"`, "round=1", "round=2", `tool_seq=1 is_error=true`, `tool_seq=2 is_error=false`, "task complete"} {
 		if !strings.Contains(string(logs), want) {
 			t.Fatalf("missing log %q in %s", want, logs)
 		}
@@ -122,9 +121,8 @@ func TestDirectReplyAndFreshHistory(t *testing.T) {
 		return schema.ToolResult{}
 	}}, "/work", false)
 	var output bytes.Buffer
-	e.output = &output
 	for i := 0; i < 2; i++ {
-		if err := e.Run(context.Background(), ""); err != nil {
+		if err := e.Run(context.Background(), "", &messageRecorder{&output}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -149,7 +147,7 @@ func TestInvalidProviderReplies(t *testing.T) {
 				t.Fatal("unexpected dispatch")
 				return schema.ToolResult{}
 			}}, "/work", false)
-			err := e.Run(context.Background(), "prompt")
+			err := e.Run(context.Background(), "prompt", nil)
 			if err == nil || tt.err != nil && !errors.Is(err, cause) {
 				t.Fatalf("error=%v", err)
 			}
@@ -172,7 +170,7 @@ func TestCancellationStopsDispatch(t *testing.T) {
 			cancel()
 			return schema.ToolResult{ToolCallID: c.ID}
 		}}, "/work", false)
-		err := e.Run(ctx, "prompt")
+		err := e.Run(ctx, "prompt", nil)
 		cancel()
 		want := 1
 		if before {
@@ -192,7 +190,7 @@ func TestToolCallLimitStopsExecution(t *testing.T) {
 		executed++
 		return schema.ToolResult{ToolCallID: c.ID}
 	}}, "/work", false)
-	if err := e.Run(context.Background(), "repeat"); err == nil || executed != 8 {
+	if err := e.Run(context.Background(), "repeat", nil); err == nil || executed != 8 {
 		t.Fatalf("executed=%d err=%v", executed, err)
 	}
 }
@@ -257,8 +255,7 @@ func TestOptionalPlanning(t *testing.T) {
 			}
 			e := NewAgentEngine(model, registry, "/work", tt.enabled)
 			var output bytes.Buffer
-			e.output = &output
-			if err := e.Run(context.Background(), "input"); err != nil {
+			if err := e.Run(context.Background(), "input", &messageRecorder{&output}); err != nil {
 				t.Fatal(err)
 			}
 			wantRequests := 2
@@ -287,8 +284,7 @@ func TestPlanningStageErrors(t *testing.T) {
 				executions++
 				return schema.ToolResult{}
 			}}, "/work", true)
-			e.output = io.Discard
-			err := e.Run(context.Background(), "input")
+			err := e.Run(context.Background(), "input", nil)
 			wantRequests := 1
 			if stage == "Action" {
 				wantRequests = 2
@@ -352,10 +348,16 @@ func TestRealDispatchAndBudget(t *testing.T) {
 			return reply, nil
 		})
 		e := NewAgentEngine(model, r, dir, false)
-		e.output = io.Discard
-		err := e.Run(t.Context(), "test")
+		err := e.Run(t.Context(), "test", nil)
 		if rounds != 2 || len(r.results) != 8 || (err != nil) != ninth || ninth && !strings.Contains(err.Error(), "limit") {
 			t.Fatal(rounds, len(r.results), err)
 		}
 	}
 }
+
+type messageRecorder struct{ *bytes.Buffer }
+
+func (*messageRecorder) OnThinking(context.Context)                         {}
+func (*messageRecorder) OnToolCall(context.Context, string, string)         {}
+func (*messageRecorder) OnToolResult(context.Context, string, string, bool) {}
+func (r *messageRecorder) OnMessage(_ context.Context, text string)         { r.WriteString(text + "\n") }
