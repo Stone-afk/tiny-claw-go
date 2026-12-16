@@ -347,7 +347,7 @@ func TestWeatherArguments(t *testing.T) {
 	}
 }
 
-var demoOutput = regexp.MustCompile("^tiny-claw-go 启动\nhello-[0-9a-f]{32}\n$")
+var demoOutput = regexp.MustCompile("^tiny-claw-go 启动\na\\.txt-[0-9a-f]{32}\nb\\.txt-[0-9a-f]{32}\nc\\.txt-[0-9a-f]{32}\n$")
 
 func TestReadObservation(t *testing.T) {
 	model := mockProvider{}
@@ -355,21 +355,25 @@ func TestReadObservation(t *testing.T) {
 	old := schema.Message{Role: schema.RoleUser, ToolCallID: "read-1", Content: "OLD"}
 	h := []schema.Message{{Role: schema.RoleUser, Content: "prompt"}, old}
 	first, err := model.Generate(t.Context(), h, defs)
-	if err != nil || len(first.ToolCalls) != 1 {
+	if err != nil || len(first.ToolCalls) != 3 {
 		t.Fatal(first, err)
 	}
-	call := first.ToolCalls[0]
-	if call.ID != "read-1" || call.Name != "read_file" || string(call.Arguments) != `{"path":"hello.txt"}` {
-		t.Fatal(call)
+	for i, path := range []string{"a.txt", "b.txt", "c.txt"} {
+		call := first.ToolCalls[i]
+		if call.ID != fmt.Sprintf("read-%d", i+1) || call.Name != "read_file" || string(call.Arguments) != fmt.Sprintf(`{"path":%q}`, path) {
+			t.Fatal(call)
+		}
 	}
 	h = append(h, *first)
 	missing := model
 	if _, err := missing.Generate(t.Context(), h, defs); err == nil {
 		t.Fatal("accepted stale observation")
 	}
-	h = append(h, schema.Message{Role: schema.RoleUser, ToolCallID: call.ID, Content: "CHANGED"}, schema.Message{Role: schema.RoleUser, ToolCallID: "other", Content: "DECOY"})
+	h = append(h, schema.Message{Role: schema.RoleUser, ToolCallID: "read-1", Content: "CHANGED"},
+		schema.Message{Role: schema.RoleUser, ToolCallID: "read-2", Content: "B"},
+		schema.Message{Role: schema.RoleUser, ToolCallID: "read-3", Content: "C"})
 	final, err := model.Generate(t.Context(), h, defs)
-	if err != nil || final.Content != "CHANGED" {
+	if err != nil || final.Content != "CHANGED\nB\nC" {
 		t.Fatal(final, err)
 	}
 }
@@ -426,7 +430,7 @@ func TestDemoLifecycle(t *testing.T) {
 				if stage == "open" {
 					return nil, fault
 				}
-				path := filepath.Join(dir, "hello.txt")
+				path := filepath.Join(dir, "a.txt")
 				data, err := os.ReadFile(path)
 				if err != nil {
 					t.Fatal(err)
@@ -436,7 +440,7 @@ func TestDemoLifecycle(t *testing.T) {
 					t.Fatal("mode")
 				}
 				written = string(data)
-				if seen[written] || !demoOutput.MatchString("tiny-claw-go 启动\n"+written+"\n") {
+				if seen[written] || !regexp.MustCompile(`^a\.txt-[0-9a-f]{32}$`).MatchString(written) {
 					t.Fatal("marker")
 				}
 				seen[written] = true
@@ -445,7 +449,7 @@ func TestDemoLifecycle(t *testing.T) {
 			}
 			ops.remove = func(dir string) error {
 				if tool != nil {
-					if _, err := tool.Execute(t.Context(), json.RawMessage(`{"path":"hello.txt"}`)); err == nil {
+					if _, err := tool.Execute(t.Context(), json.RawMessage(`{"path":"a.txt"}`)); err == nil {
 						t.Fatal("root still open")
 					}
 				}
@@ -461,7 +465,7 @@ func TestDemoLifecycle(t *testing.T) {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				got := r.Execute(ctx, schema.ToolCall{ID: "read-1", Name: "read_file", Arguments: json.RawMessage(`{"path":"hello.txt"}`)})
+				got := r.Execute(ctx, schema.ToolCall{ID: "read-1", Name: "read_file", Arguments: json.RawMessage(`{"path":"a.txt"}`)})
 				if got.IsError || got.Output != written || got.ToolCallID != "read-1" {
 					t.Fatal("sample mismatch")
 				}
@@ -662,7 +666,7 @@ func checkLocalCounts(t *testing.T, dir string, read, local, edit int) {
 		}
 	}
 	for file, probes := range map[string]map[string]int{
-		"read_file.go":  {"func NewReadFileTool(": read, "func (t *ReadFileTool) Execute(": read, "t.root.OpenFile(": read},
+		"read_file.go":  {"func NewReadFileTool(": min(read, 1), "func (t *ReadFileTool) Execute(": read, "t.root.OpenFile(": read},
 		"edit_file.go":  {"func NewEditFileTool(": edit, "func (t *EditFileTool) Execute(": edit},
 		"write_file.go": {"func NewWriteFileTool(": local + edit, "func (t *WriteFileTool) Execute(": local + edit, "t.root.WriteFile(": local + edit},
 		"bash.go":       {"func NewBashToolWithRunner(": local + edit, "func (t *BashTool) ExecutePreview(": local, "func RunLocalBash(": local, "exec.CommandContext(": local, "func runCommand(": local},
@@ -717,7 +721,7 @@ func TestLocalEntry(t *testing.T) {
 				case v == "1":
 					checkLocalCounts(t, dir, 1, 1, 0)
 				default:
-					checkLocalCounts(t, dir, 1, 0, 0)
+					checkLocalCounts(t, dir, 3, 0, 0)
 					if !demoOutput.MatchString(out) {
 						t.Fatal(out)
 					}

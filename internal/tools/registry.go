@@ -22,7 +22,7 @@ type Registry interface {
 	Execute(ctx context.Context, call schema.ToolCall) schema.ToolResult
 }
 
-// A registry is assembled and used sequentially by one engine.
+// Finish registration before Run. Concurrent read_file calls share this map read-only.
 type registry map[string]BaseTool
 
 func NewRegistry() Registry { return make(registry) }

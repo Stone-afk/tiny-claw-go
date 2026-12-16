@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"sync"
 
 	"github.com/stone/tiny-claw-go/internal/provider"
 	"github.com/stone/tiny-claw-go/internal/schema"
@@ -81,20 +82,61 @@ func (e *AgentEngine) Run(ctx context.Context, userPrompt string) error {
 			logger.Printf("task complete")
 			return nil
 		}
-		for _, call := range reply.ToolCalls {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if call.ID == "" || call.Name == "" {
-				return fmt.Errorf("tool call requires an ID and name")
-			}
-			if calls >= maxToolCalls {
-				return fmt.Errorf("tool call limit (%d) reached", maxToolCalls)
-			}
-			result := e.registry.Execute(ctx, call)
-			calls++
-			logger.Printf("tool_call_id=%q name=%q is_error=%t", call.ID, call.Name, result.IsError)
-			history = append(history, schema.Message{Role: schema.RoleUser, Content: result.Output, ToolCallID: call.ID})
+		observations, err := e.executeBatch(ctx, logger, reply.ToolCalls, maxToolCalls-calls)
+		if err != nil {
+			return err
+		}
+		calls += len(observations)
+		history = append(history, observations...)
+	}
+}
+
+func (e *AgentEngine) executeBatch(ctx context.Context, logger *log.Logger, batch []schema.ToolCall, remaining int) ([]schema.Message, error) {
+	parallel := len(batch) > 1
+	for _, call := range batch {
+		if call.Name != "read_file" {
+			parallel = false
+			break
 		}
 	}
+
+	// Preserve prefix execution on budget or validation errors. Join any reads
+	// already started before returning control to the workspace owner.
+	observations := make([]schema.Message, min(len(batch), remaining))
+	execute := func(i int, call schema.ToolCall) {
+		result := e.registry.Execute(ctx, call)
+		logger.Printf("tool_call_id=%q name=%q is_error=%t", call.ID, call.Name, result.IsError)
+		observations[i] = schema.Message{Role: schema.RoleUser, Content: result.Output, ToolCallID: call.ID}
+	}
+	var wg sync.WaitGroup
+	var err error
+	for i, call := range batch {
+		if err = ctx.Err(); err != nil {
+			break
+		}
+		if call.ID == "" || call.Name == "" {
+			err = fmt.Errorf("tool call requires an ID and name")
+			break
+		}
+		if i >= remaining {
+			err = fmt.Errorf("tool call limit (%d) reached", maxToolCalls)
+			break
+		}
+		if !parallel {
+			execute(i, call)
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, c schema.ToolCall) {
+			defer wg.Done()
+			if ctx.Err() == nil {
+				execute(idx, c)
+			}
+		}(i, call)
+	}
+	wg.Wait()
+	if err != nil {
+		return nil, err
+	}
+	return observations, ctx.Err()
 }

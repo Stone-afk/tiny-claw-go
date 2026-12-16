@@ -21,9 +21,11 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+var samples = [...]string{"a.txt", "b.txt", "c.txt"}
+
 type mockProvider struct {
 	actions int
-	call    schema.ToolCall
+	calls   []schema.ToolCall
 	start   int
 }
 
@@ -40,7 +42,13 @@ func (m *mockProvider) Generate(_ context.Context, history []schema.Message, def
 	if m.actions == 1 {
 		m.start = len(history)
 		if defs[0].Name == "read_file" {
-			m.call = schema.ToolCall{ID: "read-1", Name: "read_file", Arguments: json.RawMessage(`{"path":"hello.txt"}`)}
+			for i, path := range samples {
+				args, err := json.Marshal(map[string]string{"path": path})
+				if err != nil {
+					return nil, err
+				}
+				m.calls = append(m.calls, schema.ToolCall{ID: fmt.Sprintf("read-%d", i+1), Name: "read_file", Arguments: args})
+			}
 		} else {
 			for i := len(history) - 1; i >= 0; i-- {
 				msg := history[i]
@@ -49,15 +57,15 @@ func (m *mockProvider) Generate(_ context.Context, history []schema.Message, def
 					if err != nil {
 						return nil, err
 					}
-					m.call = schema.ToolCall{ID: "echo-1", Name: "echo", Arguments: args}
+					m.calls = []schema.ToolCall{{ID: "echo-1", Name: "echo", Arguments: args}}
 					break
 				}
 			}
-			if m.call.ID == "" {
+			if len(m.calls) == 0 {
 				return nil, errors.New("mock provider requires a user message")
 			}
 		}
-		reply.ToolCalls = []schema.ToolCall{m.call}
+		reply.ToolCalls = m.calls
 		return reply, nil
 	}
 	// Ignore observations from before this action, even if the ID is reused.
@@ -65,20 +73,22 @@ func (m *mockProvider) Generate(_ context.Context, history []schema.Message, def
 		return nil, errors.New("missing tool action")
 	}
 	action := history[m.start]
-	if action.Role != schema.RoleAssistant || len(action.ToolCalls) != 1 {
+	if action.Role != schema.RoleAssistant || len(action.ToolCalls) != len(m.calls) {
 		return nil, errors.New("missing tool action")
 	}
-	call := action.ToolCalls[0]
-	if call.ID != m.call.ID || call.Name != m.call.Name {
-		return nil, errors.New("unexpected tool action")
-	}
-	for _, msg := range history[m.start+1:] {
-		if msg.Role == schema.RoleUser && msg.ToolCallID == call.ID {
-			reply.Content = msg.Content
-			return reply, nil
+	var outputs []string
+	for i, call := range m.calls {
+		if action.ToolCalls[i].ID != call.ID || action.ToolCalls[i].Name != call.Name {
+			return nil, errors.New("unexpected tool action")
 		}
+		pos := m.start + 1 + i
+		if pos >= len(history) || history[pos].Role != schema.RoleUser || history[pos].ToolCallID != call.ID {
+			return nil, errors.New("missing tool observation")
+		}
+		outputs = append(outputs, history[pos].Content)
 	}
-	return nil, errors.New("missing tool observation")
+	reply.Content = strings.Join(outputs, "\n")
+	return reply, nil
 }
 
 func stringArgument(raw json.RawMessage, key string) (string, error) {
@@ -194,15 +204,17 @@ func withDemo(fs demoFS, run func(string, tools.Registry) error) (err error) {
 			err = errors.Join(err, errors.New("cannot remove demo workspace"))
 		}
 	}()
-	f, err := fs.create(filepath.Join(dir, "hello.txt"))
-	if err != nil {
-		return errors.New("cannot create sample")
-	}
-	var marker [16]byte
-	rand.Read(marker[:])
-	_, writeErr := fmt.Fprintf(f, "hello-%x", marker)
-	if closeErr := f.Close(); writeErr != nil || closeErr != nil {
-		return errors.New("cannot save sample")
+	for _, path := range samples {
+		f, err := fs.create(filepath.Join(dir, path))
+		if err != nil {
+			return errors.New("cannot create sample")
+		}
+		var marker [16]byte
+		rand.Read(marker[:])
+		_, writeErr := fmt.Fprintf(f, "%s-%x", path, marker)
+		if closeErr := f.Close(); writeErr != nil || closeErr != nil {
+			return errors.New("cannot save sample")
+		}
 	}
 	reader, err := fs.open(dir)
 	if err != nil {
@@ -231,7 +243,7 @@ func run(ctx context.Context, args []string) error {
 			return runLocal(ctx, demoFiles(), versionOnly, os.Stdout)
 		}
 		return withDemo(demoFiles(), func(_ string, r tools.Registry) error {
-			return engine.NewAgentEngine(&mockProvider{}, r, "read-demo", true).Run(ctx, "读取 hello.txt 并返回内容")
+			return engine.NewAgentEngine(&mockProvider{}, r, "read-demo", true).Run(ctx, "一次读取 a.txt、b.txt、c.txt 并按序返回内容")
 		})
 	}
 	_, err = os.Getwd()
