@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -9,7 +10,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/stone/tiny-claw-go/internal/engine"
 	"github.com/stone/tiny-claw-go/internal/provider"
@@ -162,15 +165,17 @@ func loadLLMConfig() (llmConfig, error) {
 // Keep filesystem operations local to one run so failures can be exercised
 // without changing process-wide state.
 type demoFS struct {
-	mkdir  func() (string, error)
-	create func(string) (io.WriteCloser, error)
-	open   func(string) (*tools.ReadFileTool, error)
-	remove func(string) error
+	closeRoot func(io.Closer) error
+	mkdir     func() (string, error)
+	create    func(string) (io.WriteCloser, error)
+	open      func(string) (*tools.ReadFileTool, error)
+	remove    func(string) error
 }
 
 func demoFiles() demoFS {
 	return demoFS{
-		mkdir: func() (string, error) { return os.MkdirTemp("", "tiny-claw-") },
+		closeRoot: io.Closer.Close,
+		mkdir:     func() (string, error) { return os.MkdirTemp("", "tiny-claw-") },
 		create: func(path string) (io.WriteCloser, error) {
 			return os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		},
@@ -219,11 +224,17 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	if config.protocol == "" && len(args) == 0 {
-		return withDemo(demoFiles(), func(dir string, r tools.Registry) error {
-			return engine.NewAgentEngine(&mockProvider{}, r, dir, true).Run(ctx, "读取 hello.txt 并返回内容")
+		if os.Getenv("CLAW_LOCAL_DEMO") == "edit" {
+			return runEdit(ctx, demoFiles(), tools.NewRegistry(), os.Stdout)
+		}
+		if os.Getenv("CLAW_LOCAL_DEMO") == "1" {
+			return runLocal(ctx, demoFiles(), versionOnly, os.Stdout)
+		}
+		return withDemo(demoFiles(), func(_ string, r tools.Registry) error {
+			return engine.NewAgentEngine(&mockProvider{}, r, "read-demo", true).Run(ctx, "读取 hello.txt 并返回内容")
 		})
 	}
-	dir, err := os.Getwd()
+	_, err = os.Getwd()
 	if err != nil {
 		return errors.New("cannot locate working directory")
 	}
@@ -245,7 +256,7 @@ func run(ctx context.Context, args []string) error {
 			input = "北京今天天气怎么样，适合跑步吗？"
 		}
 	}
-	return engine.NewAgentEngine(model, registry, dir, config.protocol == "").Run(ctx, input)
+	return engine.NewAgentEngine(model, registry, "cli", config.protocol == "").Run(ctx, input)
 }
 
 func main() {
@@ -254,4 +265,237 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+const statusPath = "demo/status.txt"
+
+var releaseLine = regexp.MustCompile(`\Ago version go[0-9]+\.[0-9]+(\.[0-9]+)? [a-z0-9]+/[a-z0-9]+\n\z`)
+var invalidTurn = errors.New("演示步骤核对失败")
+
+func versionOnly(ctx context.Context, dir, command string, w io.Writer) error {
+	if command != "go version" {
+		return &tools.BashError{Kind: "input"}
+	}
+	return tools.RunLocalBash(ctx, dir, command, w)
+}
+
+// The session is both the scripted provider and the gate in front of its
+// private registry. Only one approved request may be outstanding.
+type localSession struct {
+	tools.Registry
+	requests    [3]schema.ToolCall
+	observed    [3]string
+	marker      string
+	step, start int
+	pending     bool
+	result      *schema.ToolResult
+	failure     error
+	cleanup     func() error
+	done        bool
+}
+
+func newSession(marker string, cleanup func() error) *localSession {
+	args, _ := json.Marshal(map[string]string{"path": statusPath, "content": marker})
+	return &localSession{Registry: tools.NewRegistry(), marker: marker, cleanup: cleanup, requests: [3]schema.ToolCall{
+		{ID: "W", Name: "write_file", Arguments: args},
+		{ID: "R", Name: "read_file", Arguments: json.RawMessage(`{"path":"demo/status.txt"}`)},
+		{ID: "V", Name: "bash", Arguments: json.RawMessage(`{"command":"go version"}`)},
+	}}
+}
+
+func (d *localSession) script() *schema.Message {
+	reply := &schema.Message{Role: schema.RoleAssistant}
+	if d.step < len(d.requests) {
+		call := d.requests[d.step]
+		call.Arguments = bytes.Clone(call.Arguments)
+		reply.ToolCalls = []schema.ToolCall{call}
+	}
+	return reply
+}
+
+func (d *localSession) matches(call schema.ToolCall) bool {
+	if d.step >= len(d.requests) {
+		return false
+	}
+	want := d.requests[d.step]
+	return call.ID == want.ID && call.Name == want.Name && bytes.Equal(call.Arguments, want.Arguments)
+}
+func (d *localSession) approve(reply *schema.Message, start int) error {
+	if d.pending || d.done || reply == nil || reply.Role != schema.RoleAssistant || reply.Content != "" || reply.ToolCallID != "" {
+		return invalidTurn
+	}
+	if d.step == len(d.requests) {
+		if len(reply.ToolCalls) != 0 {
+			return invalidTurn
+		}
+		if err := d.cleanup(); err != nil {
+			return err
+		}
+		d.done = true
+		return nil
+	}
+	if len(reply.ToolCalls) != 1 || !d.matches(reply.ToolCalls[0]) {
+		return invalidTurn
+	}
+	d.start, d.pending = start, true
+	return nil
+}
+
+func (d *localSession) Execute(ctx context.Context, call schema.ToolCall) schema.ToolResult {
+	if !d.pending || d.result != nil || !d.matches(call) || ctx.Err() != nil || d.failure != nil {
+		d.failure = invalidTurn
+		return schema.ToolResult{ToolCallID: call.ID, IsError: true, Output: "tool execution failed"}
+	}
+	// Reserve the slot before dispatch, including during synchronous callbacks.
+	d.result = &schema.ToolResult{}
+	*d.result = d.Registry.Execute(ctx, call)
+	return *d.result
+}
+
+func (d *localSession) Generate(ctx context.Context, h []schema.Message, _ []schema.ToolDefinition) (*schema.Message, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if d.failure != nil {
+		return nil, d.failure
+	}
+	if d.pending {
+		r := d.result
+		if r == nil || r.IsError || len(h) != d.start+2 {
+			return nil, invalidTurn
+		}
+		action, obs := h[d.start], h[d.start+1]
+		if action.Role != schema.RoleAssistant || action.Content != "" || action.ToolCallID != "" || len(action.ToolCalls) != 1 || !d.matches(action.ToolCalls[0]) ||
+			obs.Role != schema.RoleUser || len(obs.ToolCalls) != 0 || obs.ToolCallID != d.requests[d.step].ID || r.ToolCallID != obs.ToolCallID || obs.Content != r.Output {
+			return nil, invalidTurn
+		}
+		d.observed[d.step] = obs.Content
+		d.step++
+		d.pending, d.result = false, nil
+	}
+	reply := d.script()
+	if err := d.approve(reply, len(h)); err != nil {
+		return nil, err
+	}
+	return reply, nil
+}
+
+// Validate the actual tool output before the registry exposes any text.
+type checkedTool struct {
+	tools.BaseTool
+	session *localSession
+}
+
+func (t checkedTool) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+	var out string
+	var err error
+	var truncated bool
+	if bash, ok := t.BaseTool.(*tools.BashTool); ok {
+		out, truncated, err = bash.ExecutePreview(ctx, raw)
+		if err != nil || truncated || len(out) > 128 || !releaseLine.MatchString(out) {
+			reason := "版本输出无效"
+			var be *tools.BashError
+			if errors.As(err, &be) {
+				switch be.Kind {
+				case "input":
+					reason = "命令参数无效"
+				case "workspace":
+					reason = "目录无效"
+				case "start":
+					reason = "无法启动"
+				case "exit":
+					reason = "非零退出"
+				case "wait":
+					reason = "进程收尾失败"
+				case "timeout":
+					reason = "超时"
+				case "canceled":
+					reason = "已取消"
+				}
+			}
+			if truncated {
+				reason += " [已截断]"
+			}
+			t.session.failure = fmt.Errorf("查询版本失败（%s）", reason)
+		}
+	} else {
+		out, err = t.BaseTool.Execute(ctx, raw)
+		if t.Name() == "write_file" {
+			if err != nil || out != statusPath {
+				t.session.failure = errors.New("写入失败")
+			}
+		} else if err != nil || out != t.session.marker {
+			t.session.failure = errors.New("读回核对失败")
+		}
+	}
+	if t.session.failure != nil {
+		return "", t.session.failure
+	}
+	return out, nil
+}
+
+func runLocal(ctx context.Context, fs demoFS, runner tools.BashRunner, dst io.Writer) (err error) {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	dir, err := fs.mkdir()
+	if err != nil {
+		return errors.New("创建演示目录失败")
+	}
+	var reader *tools.ReadFileTool
+	var writer *tools.WriteFileTool
+	cleanup := sync.OnceValue(func() error {
+		var failure error
+		if reader != nil && fs.closeRoot(reader) != nil {
+			failure = errors.New("关闭读目录失败")
+		}
+		if writer != nil && fs.closeRoot(writer) != nil {
+			failure = errors.Join(failure, errors.New("关闭写目录失败"))
+		}
+		if fs.remove(dir) != nil {
+			failure = errors.Join(failure, errors.New("删除演示目录失败"))
+		}
+		return failure
+	})
+	defer func() {
+		if e := cleanup(); e != nil && !errors.Is(err, e) {
+			err = errors.Join(err, e)
+		}
+	}()
+	writer, err = tools.NewWriteFileTool(dir)
+	if err != nil {
+		return errors.New("打开写目录失败")
+	}
+	reader, err = fs.open(dir)
+	if err != nil {
+		return errors.New("打开读目录失败")
+	}
+	bash, err := tools.NewBashToolWithRunner(dir, runner)
+	if err != nil {
+		return errors.New("初始化版本查询失败")
+	}
+	var seed [16]byte
+	rand.Read(seed[:])
+	d := newSession(fmt.Sprintf("status-%x", seed), cleanup)
+	for _, tool := range []tools.BaseTool{reader, writer, bash} {
+		d.Register(checkedTool{tool, d})
+	}
+	if err := engine.NewAgentEngine(d, d, "local-demo", false).Run(ctx, "写入、读回并查询 Go 版本"); err != nil {
+		// Cancellation can stop the loop before Generate reports the safe diagnostic.
+		if ctx.Err() != nil && d.failure != nil {
+			return errors.Join(d.failure, ctx.Err())
+		}
+		return err
+	}
+	if !d.done {
+		return invalidTurn
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	answer := fmt.Sprintf("文件 %s\n读回 %s\n版本 %s", d.observed[0], d.observed[1], d.observed[2])
+	if n, err := io.WriteString(dst, answer); err != nil || n != len(answer) {
+		return errors.Join(errors.New("输出演示结果失败"), ctx.Err())
+	}
+	return ctx.Err()
 }
