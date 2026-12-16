@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stone/tiny-claw-go/internal/schema"
 	"github.com/stone/tiny-claw-go/internal/tools"
@@ -479,7 +480,7 @@ func TestDemoLifecycle(t *testing.T) {
 }
 
 func TestWeatherBatch(t *testing.T) {
-	binary := buildTestCLI(t)
+	binary := measuredCLI(t)
 	for _, protocol := range []string{"openai", "anthropic"} {
 		for _, bad := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/missingID=%t", protocol, bad), func(t *testing.T) {
@@ -497,11 +498,23 @@ func TestWeatherBatch(t *testing.T) {
 						t.Error("unsafe request")
 					}
 					var body struct {
+						Tools    []map[string]any
 						Messages []map[string]any
 						Thinking struct{ Type string }
 					}
 					if json.Unmarshal(raw, &body) != nil || body.Thinking.Type != "disabled" {
 						t.Error("invalid request")
+					}
+					if len(body.Tools) != 1 {
+						t.Error("expected only weather")
+						return
+					}
+					tool := body.Tools[0]
+					if protocol == "openai" {
+						tool, _ = tool["function"].(map[string]any)
+					}
+					if tool["name"] != "get_weather" {
+						t.Error("unexpected tool")
 					}
 					w.Header().Set("Content-Type", "application/json")
 					if requests == 1 {
@@ -510,29 +523,35 @@ func TestWeatherBatch(t *testing.T) {
 							id = ""
 						}
 						if protocol == "openai" {
-							fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"F","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"hello.txt\"}"}},{"id":%q,"type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"北京\"}"}}]}}]}`, id)
+							fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"F","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"hello.txt\"}"}},{"id":"W","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"hello.txt\",\"content\":\"x\"}"}},{"id":"V","type":"function","function":{"name":"bash","arguments":"{\"command\":\"go version\"}"}},{"id":%q,"type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"北京\"}"}}]}}]}`, id)
 						} else {
-							fmt.Fprintf(w, `{"role":"assistant","content":[{"type":"tool_use","id":"F","name":"read_file","input":{"path":"hello.txt"}},{"type":"tool_use","id":%q,"name":"get_weather","input":{"city":"北京"}}]}`, id)
+							fmt.Fprintf(w, `{"role":"assistant","content":[{"type":"tool_use","id":"F","name":"read_file","input":{"path":"hello.txt"}},{"type":"tool_use","id":"W","name":"write_file","input":{"path":"hello.txt","content":"x"}},{"type":"tool_use","id":"V","name":"bash","input":{"command":"go version"}},{"type":"tool_use","id":%q,"name":"get_weather","input":{"city":"北京"}}]}`, id)
 						}
 						return
 					}
 					msgs := body.Messages
 					last := msgs[len(msgs)-1]
 					if protocol == "openai" {
-						prev := msgs[len(msgs)-2]
+						for i, id := range []string{"F", "W", "V"} {
+							prev := msgs[len(msgs)-4+i]
+							if prev["tool_call_id"] != id || prev["content"] != "unknown tool" {
+								t.Error("local tool available")
+							}
+						}
+						prev := msgs[len(msgs)-4]
 						if prev["role"] != "tool" || last["role"] != "tool" || prev["tool_call_id"] != "F" || last["tool_call_id"] != "G" || prev["content"] != "unknown tool" || last["content"] != "北京（模拟）：晴，25°C" {
 							t.Error("wrong tool messages")
 						}
 						fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
 					} else {
 						blocks := last["content"].([]any)
-						if last["role"] != "user" || len(blocks) != 2 {
+						if last["role"] != "user" || len(blocks) != 4 {
 							t.Error("wrong grouping")
 							return
 						}
-						for i, id := range []string{"F", "G"} {
+						for i, id := range []string{"F", "W", "V", "G"} {
 							b := blocks[i].(map[string]any)
-							if b["type"] != "tool_result" || b["tool_use_id"] != id || b["content"].([]any)[0].(map[string]any)["text"] != []string{"unknown tool", "北京（模拟）：晴，25°C"}[i] {
+							if b["type"] != "tool_result" || b["tool_use_id"] != id || b["content"].([]any)[0].(map[string]any)["text"] != []string{"unknown tool", "unknown tool", "unknown tool", "北京（模拟）：晴，25°C"}[i] {
 								t.Error("wrong observation")
 							}
 						}
@@ -541,9 +560,14 @@ func TestWeatherBatch(t *testing.T) {
 				}))
 				cmd := exec.Command(binary)
 				cmd.Dir = dir
-				cmd.Env = append(cliTestEnv(), "LLM_PROTOCOL="+protocol, "LLM_BASE_URL="+server.URL)
+				cov := t.TempDir()
+				cmd.Env = append(cliTestEnv(), "GOCOVERDIR="+cov, "CLAW_LOCAL_DEMO=1", "LLM_PROTOCOL="+protocol, "LLM_BASE_URL="+server.URL)
 				out, err := cmd.CombinedOutput()
 				server.Close()
+				checkLocalCounts(t, cov, 0, 0)
+				if data, e := os.ReadFile(filepath.Join(dir, "hello.txt")); e != nil || string(data) != "FORBIDDEN" {
+					t.Fatal("target changed")
+				}
 				logs := string(out)
 				if strings.Contains(logs, "FORBIDDEN") || strings.Contains(logs, "fake-key") {
 					t.Fatal("leak")
@@ -589,6 +613,488 @@ func TestDemoCreationFailure(t *testing.T) {
 		entries, err := os.ReadDir(dir)
 		if err != nil || len(entries) != 0 {
 			t.Fatal("workspace retained")
+		}
+	}
+}
+
+// Measure the actual CLI in a fresh coverage directory per invocation.
+// Positive controls also catch stale probes after source changes.
+func measuredCLI(t *testing.T) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "claw")
+	cmd := exec.Command("go", "build", "-cover", "-covermode=atomic", "-coverpkg=.,github.com/stone/tiny-claw-go/internal/tools", "-o", bin, ".")
+	cmd.Env = cliTestEnv()
+	if b, err := cmd.CombinedOutput(); err != nil {
+		t.Fatal(err, string(b))
+	}
+	return bin
+}
+
+func checkLocalCounts(t *testing.T, dir string, read, local int) {
+	t.Helper()
+	profile := filepath.Join(dir, "counts")
+	if b, err := exec.Command("go", "tool", "covdata", "textfmt", "-i="+dir, "-o="+profile).CombinedOutput(); err != nil {
+		t.Fatal(err, string(b))
+	}
+	data, err := os.ReadFile(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for _, block := range strings.Split(string(data), "\n") {
+		file, span, ok := strings.Cut(block, ":")
+		if !ok || file == "mode" {
+			continue
+		}
+		var line, col, end, last, stmts, n int
+		if _, err := fmt.Sscanf(span, "%d.%d,%d.%d %d %d", &line, &col, &end, &last, &stmts, &n); err != nil {
+			t.Fatal(err)
+		}
+		key := fmt.Sprintf("%s:%d", filepath.Base(file), line)
+		if _, ok := counts[key]; !ok {
+			counts[key] = n
+		}
+	}
+	for file, probes := range map[string]map[string]int{
+		"read_file.go":  {"func NewReadFileTool(": read, "func (t *ReadFileTool) Execute(": read, "t.root.OpenFile(": read},
+		"write_file.go": {"func NewWriteFileTool(": local, "func (t *WriteFileTool) Execute(": local, "t.root.WriteFile(": local},
+		"bash.go":       {"func NewBashToolWithRunner(": local, "func (t *BashTool) ExecutePreview(": local, "func RunLocalBash(": local, "exec.CommandContext(": local, "func runCommand(": local},
+	} {
+		src, err := os.ReadFile(filepath.Join("../../internal/tools", file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for probe, want := range probes {
+			prefix, _, ok := strings.Cut(string(src), probe)
+			if !ok {
+				t.Fatal("missing probe", probe)
+			}
+			key := fmt.Sprintf("%s:%d", file, 1+strings.Count(prefix, "\n"))
+			if n, found := counts[key]; !found || n != want {
+				t.Errorf("%s %s count=%d found=%t want=%d", key, probe, n, found, want)
+			}
+		}
+	}
+	t.Logf("checked read constructor/execute/open=%d write and bash constructors/executions, target write and command=%d", read, local)
+}
+
+func TestLocalEntry(t *testing.T) {
+	binary := measuredCLI(t)
+	for _, v := range []string{"", "0", "true", " 1", "1 ", "1"} {
+		for _, args := range [][]string{nil, {""}, {"a", "b"}} {
+			t.Run(fmt.Sprintf("switch=%q/argc=%d", v, len(args)), func(t *testing.T) {
+				dir := t.TempDir()
+				env := []string{"GOCOVERDIR=" + dir}
+				if v != "" {
+					env = append(env, "CLAW_LOCAL_DEMO="+v)
+				}
+				out, _, err := runTestCLI(t, binary, "", env, args...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch {
+				case len(args) > 0:
+					checkLocalCounts(t, dir, 0, 0)
+					want := "tiny-claw-go 启动\n"
+					if text := strings.Join(args, " "); text != "" {
+						want += text + "\n"
+					}
+					if out != want {
+						t.Fatal(out)
+					}
+				case v == "1":
+					checkLocalCounts(t, dir, 1, 1)
+				default:
+					checkLocalCounts(t, dir, 1, 0)
+					if !demoOutput.MatchString(out) {
+						t.Fatal(out)
+					}
+				}
+			})
+		}
+	}
+	env := []string{"CLAW_LOCAL_DEMO=1"}
+	for _, p := range []string{"bad", "openai", "anthropic"} {
+		dir := t.TempDir()
+		out, _, err := runTestCLI(t, binary, "", append(env, "LLM_PROTOCOL="+p, "GOCOVERDIR="+dir))
+		if err == nil || out != "tiny-claw-go 启动\n" {
+			t.Fatal(out, err)
+		}
+		checkLocalCounts(t, dir, 0, 0)
+	}
+	env = append(env, "GOCOVERDIR="+t.TempDir())
+	version, err := exec.Command("go", "version").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last string
+	for range 2 {
+		out, log, err := runTestCLI(t, binary, "", env)
+		if err != nil || out == last || !strings.HasSuffix(out, "版本 "+string(version)) || !regexp.MustCompile(`^tiny-claw-go 启动\n文件 demo/status.txt\n读回 status-[a-f0-9]{32}\n版本 `).MatchString(out) || strings.Count(log, "stage=Action") != 4 || strings.Contains(log, "Thinking") || strings.Count(log, "is_error=false") != 3 {
+			t.Fatal(out, log, err)
+		}
+		last = out
+	}
+}
+
+func TestLocalLifecycle(t *testing.T) {
+	for _, failure := range []string{"", "remove", "cancel", "extra", "exit", "truncated", "short", "cancel-short", "cancel-output", "open", "stale"} {
+		t.Run("failure="+failure, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			fs := demoFiles()
+			var disk string
+			calls, removed := 0, 0
+			fs.remove = func(dir string) error {
+				removed++
+				b, err := os.ReadFile(filepath.Join(dir, "demo/status.txt"))
+				if failure != "open" && err != nil {
+					t.Fatal(err)
+				}
+				disk = string(b)
+				if err := os.RemoveAll(dir); err != nil {
+					t.Fatal(err)
+				}
+				if failure == "remove" {
+					return errors.New("PRIVATE")
+				}
+				if failure == "cancel" {
+					cancel()
+				}
+				return nil
+			}
+			if failure == "open" {
+				fs.open = func(string) (*tools.ReadFileTool, error) { return nil, errors.New("PRIVATE") }
+			}
+			if failure == "stale" {
+				fs.open = func(dir string) (*tools.ReadFileTool, error) {
+					other := t.TempDir()
+					if err := os.Mkdir(filepath.Join(other, "demo"), 0700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(other, "demo/status.txt"), bytes.Repeat([]byte("x"), 39), 0600); err != nil {
+						t.Fatal(err)
+					}
+					return tools.NewReadFileTool(other)
+				}
+			}
+			const version = "go version go9.87 test/abc\n"
+			runner := func(ctx context.Context, dir, command string, w io.Writer) error {
+				calls++
+				if command != "go version" {
+					t.Fatal(command)
+				}
+				io.WriteString(w, version)
+				switch failure {
+				case "extra":
+					io.WriteString(w, "PRIVATE")
+				case "exit":
+					return &tools.BashError{Kind: "exit"}
+				case "truncated":
+					io.WriteString(w, strings.Repeat("PRIVATE", 2000))
+				}
+				return nil
+			}
+			var buf bytes.Buffer
+			var dst io.Writer = &buf
+			if failure == "short" {
+				dst = shortOutput{}
+			} else if failure == "cancel-short" {
+				dst = shortOutput{cancel}
+			} else if failure == "cancel-output" {
+				dst = cancelOutput(cancel)
+			}
+			err := runLocal(ctx, fs, runner, dst)
+			if (failure == "cancel-output" || failure == "cancel-short") && !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancel during final write: got %v, want context.Canceled", err)
+			}
+			wantCalls := 1
+			if failure == "open" || failure == "stale" {
+				wantCalls = 0
+			}
+			if removed != 1 || calls != wantCalls {
+				t.Fatal(removed, calls)
+			}
+			if failure == "" {
+				if err != nil || len(disk) != 39 || buf.String() != "文件 demo/status.txt\n读回 "+disk+"\n版本 "+version {
+					t.Fatal(buf.String(), err)
+				}
+			} else if err == nil || buf.Len() != 0 || strings.Contains(err.Error(), "PRIVATE") || strings.Contains(err.Error(), "已截断") != (failure == "truncated") {
+				t.Fatal(err, buf.String())
+			}
+		})
+	}
+}
+
+type cancelOutput context.CancelFunc
+
+func (cancel cancelOutput) Write(p []byte) (int, error) {
+	cancel()
+	return len(p), nil
+}
+
+type shortOutput struct{ cancel context.CancelFunc }
+
+func (w shortOutput) Write(p []byte) (int, error) {
+	if w.cancel != nil {
+		w.cancel()
+	}
+	return len(p) - 1, nil
+}
+
+func TestDemoGuard(t *testing.T) {
+	for _, bad := range []string{"extra", "argument", "answer", "missing", "duplicate", "stale", "forged", "failed", "reentry"} {
+		d := newSession("value", func() error { return nil })
+		reply := d.script()
+		switch bad {
+		case "extra":
+			reply.ToolCalls = append(reply.ToolCalls, reply.ToolCalls[0])
+		case "argument":
+			reply.ToolCalls[0].Arguments[0] = '!'
+		case "answer":
+			reply.Content = "done"
+		}
+		if bad == "extra" || bad == "argument" || bad == "answer" {
+			if d.approve(reply, 0) == nil {
+				t.Fatal(bad)
+			}
+			continue
+		}
+		if err := d.approve(reply, 0); err != nil {
+			t.Fatal(err)
+		}
+		d.result = &schema.ToolResult{ToolCallID: "W", Output: "demo/status.txt"}
+		obs := schema.Message{Role: schema.RoleUser, ToolCallID: "W", Content: "demo/status.txt"}
+		h := []schema.Message{*reply, obs}
+		switch bad {
+		case "missing":
+			h = h[:1]
+		case "duplicate":
+			h = append(h, obs)
+		case "stale":
+			d.start = len(h)
+		case "forged":
+			h[1].Content = "other"
+		case "failed":
+			d.result.IsError = true
+		case "reentry":
+			if !d.Execute(t.Context(), reply.ToolCalls[0]).IsError {
+				t.Fatal(bad)
+			}
+		}
+		if _, err := d.Generate(t.Context(), h, nil); err == nil {
+			t.Fatal(bad)
+		}
+	}
+}
+
+func TestVersionObservationSource(t *testing.T) {
+	for _, change := range []bool{false, true} {
+		d := newSession("marker", func() error { return nil })
+		d.step = 2
+		actual := "go version go1.26.4 darwin/amd64\n"
+		b, err := tools.NewBashToolWithRunner(t.TempDir(), func(_ context.Context, _, _ string, w io.Writer) error {
+			_, err := io.WriteString(w, actual)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.Register(checkedTool{b, d})
+		reply, err := d.Generate(t.Context(), nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := d.Execute(t.Context(), reply.ToolCalls[0])
+		if result.IsError || result.Output != actual {
+			t.Fatal(result)
+		}
+		obs := schema.Message{Role: schema.RoleUser, ToolCallID: "V", Content: result.Output}
+		if change {
+			obs.Content = "go version go1.26.5 darwin/amd64\n"
+		}
+		_, err = d.Generate(t.Context(), []schema.Message{*reply, obs}, nil)
+		if change && (err == nil || d.done) || !change && (err != nil || !d.done || d.observed[2] != actual) {
+			t.Fatal(change, err)
+		}
+	}
+	if err := versionOnly(t.Context(), t.TempDir(), "pwd", io.Discard); err == nil {
+		t.Fatal("demo accepted pwd")
+	}
+}
+
+func TestLocalDiagnostic(t *testing.T) {
+	for _, mode := range []string{"exit", "runner-timeout", "parent-timeout", "parent-cancel", "cancel-cleanup"} {
+		for _, n := range []int{8000, 8001} {
+			t.Run(fmt.Sprintf("%s-%d", mode, n), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+				defer cancel()
+				fs := demoFiles()
+				calls, removed := 0, 0
+				fs.remove = func(dir string) error {
+					removed++
+					err := os.RemoveAll(dir)
+					if mode == "cancel-cleanup" {
+						return errors.New("PRIVATE")
+					}
+					return err
+				}
+				var out bytes.Buffer
+				runner := func(child context.Context, dir, cmd string, w io.Writer) error {
+					calls++
+					if cmd != "go version" {
+						t.Fatal("unexpected command")
+					}
+					io.WriteString(w, "PRIVATE"+strings.Repeat("X", n-7))
+					switch mode {
+					case "parent-timeout":
+						<-child.Done()
+						return child.Err()
+					case "parent-cancel", "cancel-cleanup":
+						cancel()
+						return child.Err()
+					case "runner-timeout":
+						return context.DeadlineExceeded
+					default:
+						return &tools.BashError{Kind: "exit"}
+					}
+				}
+				err := runLocal(ctx, fs, runner, &out)
+				t.Logf("error=%v calls=%d cleanup=%d summaryBytes=%d", err, calls, removed, out.Len())
+				if err == nil || calls != 1 || removed != 1 || out.Len() != 0 || strings.Contains(err.Error(), "PRIVATE") {
+					t.Fatal("unexpected result")
+				}
+				if mode == "cancel-cleanup" && !strings.Contains(err.Error(), "删除演示目录失败") {
+					t.Error("missing cleanup failure")
+				}
+				if !strings.Contains(err.Error(), "查询版本失败") {
+					t.Error("missing step")
+				}
+				if ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
+					t.Error("lost parent error")
+				}
+				if strings.Contains(err.Error(), "已截断") != (n > 8000) {
+					t.Error("local truncation flag mismatch")
+				}
+			})
+		}
+	}
+}
+
+func TestLocalCleanupOrder(t *testing.T) {
+	for _, failure := range []string{"mkdir", "open", "read", "write", "remove", "read write remove"} {
+		t.Run(failure, func(t *testing.T) {
+			parent := t.TempDir()
+			sibling := filepath.Join(parent, "sibling")
+			if err := os.Mkdir(sibling, 0700); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Stat(sibling)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fs := demoFiles()
+			fault := errors.New("PRIVATE")
+			var dir string
+			var events []string
+			fs.mkdir = func() (string, error) {
+				if failure == "mkdir" {
+					return "", fault
+				}
+				var err error
+				dir, err = os.MkdirTemp(parent, "demo-")
+				return dir, err
+			}
+			if failure == "open" {
+				fs.open = func(string) (*tools.ReadFileTool, error) { return nil, fault }
+			}
+			fs.closeRoot = func(c io.Closer) error {
+				name := "write"
+				if _, ok := c.(*tools.ReadFileTool); ok {
+					name = "read"
+				}
+				events = append(events, name)
+				if err := c.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(failure, name) {
+					return fault
+				}
+				return nil
+			}
+			fs.remove = func(path string) error {
+				if path != dir || dir == "" {
+					t.Fatal("wrong cleanup target")
+				}
+				events = append(events, "remove")
+				if strings.Contains(failure, "remove") {
+					return fault
+				}
+				return os.RemoveAll(path)
+			}
+			var out bytes.Buffer
+			runner := func(_ context.Context, _, _ string, w io.Writer) error {
+				events = append(events, "run")
+				_, err := io.WriteString(w, "go version go1.25 darwin/amd64\n")
+				return err
+			}
+			err = runLocal(t.Context(), fs, runner, &out)
+			want := "run read write remove"
+			switch failure {
+			case "mkdir":
+				want = ""
+			case "open":
+				want = "write remove"
+			}
+			t.Logf("events=%v err=%v", events, err)
+			if strings.Join(events, " ") != want || out.Len() != 0 || err == nil || strings.Contains(err.Error(), "PRIVATE") {
+				t.Fatal(events, err)
+			}
+			for stage, msg := range map[string]string{"mkdir": "创建演示目录失败", "open": "打开读目录失败", "read": "关闭读目录失败", "write": "关闭写目录失败", "remove": "删除演示目录失败"} {
+				if strings.Contains(err.Error(), msg) != strings.Contains(failure, stage) {
+					t.Error(stage, err)
+				}
+			}
+			after, e := os.Stat(sibling)
+			if e != nil || !os.SameFile(before, after) {
+				t.Fatal("sibling changed")
+			}
+			if dir != "" {
+				_, e = os.Stat(dir)
+				if strings.Contains(failure, "remove") {
+					if e != nil {
+						t.Fatal(e)
+					}
+				} else if !os.IsNotExist(e) {
+					t.Fatal("residue")
+				}
+			}
+		})
+	}
+}
+
+func TestLocalVersionDeliveryFailure(t *testing.T) {
+	for _, cause := range []error{nil, io.ErrClosedPipe, io.ErrShortWrite} {
+		fs := demoFiles()
+		var out, received bytes.Buffer
+		calls, removed := 0, 0
+		fs.remove = func(dir string) error { removed++; return os.RemoveAll(dir) }
+		err := runLocal(t.Context(), fs, func(ctx context.Context, dir, cmd string, w io.Writer) error {
+			calls++
+			if cause != nil {
+				io.WriteString(w, "go version go1.25 darwin/amd64\n")
+				return cause
+			}
+			r, p := io.Pipe()
+			r.Close()
+			defer p.Close()
+			return versionOnly(ctx, dir, cmd, io.MultiWriter(&received, p))
+		}, &out)
+		if cause == nil && !releaseLine.Match(received.Bytes()) {
+			t.Fatal("missing child output")
+		}
+		if err == nil || !strings.Contains(err.Error(), "进程收尾失败") || out.Len() != 0 || calls != 1 || removed != 1 {
+			t.Fatal(err, calls, removed, out.Len())
 		}
 	}
 }
