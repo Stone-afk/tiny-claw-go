@@ -1,8 +1,13 @@
 package tools
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"log"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/stone/tiny-claw-go/internal/schema"
@@ -11,6 +16,7 @@ import (
 type stubRegistry struct{ definitions []schema.ToolDefinition }
 
 func (r stubRegistry) GetAvailableTools() []schema.ToolDefinition { return r.definitions }
+
 func (stubRegistry) Execute(_ context.Context, call schema.ToolCall) schema.ToolResult {
 	if call.Name == "fail" {
 		return schema.ToolResult{ToolCallID: call.ID, Output: "raw error", IsError: true}
@@ -34,5 +40,68 @@ func TestRegistryContract(t *testing.T) {
 		if got := registry.Execute(context.Background(), tt.call); got != tt.want {
 			t.Fatalf("Execute(%s) = %#v, want %#v", tt.call.ID, got, tt.want)
 		}
+	}
+}
+
+func (stubRegistry) Register(BaseTool) {}
+
+type probe struct {
+	name, value string
+	calls       int
+	ctx         context.Context
+	args        string
+	err         error
+}
+
+func (p *probe) Name() string { return p.name }
+
+func (p *probe) Definition() schema.ToolDefinition {
+	return schema.ToolDefinition{Name: "other", Description: p.value}
+}
+
+func (p *probe) Execute(ctx context.Context, args json.RawMessage) (string, error) {
+	p.calls++
+	p.ctx, p.args = ctx, string(args)
+	return p.value, p.err
+}
+
+func TestRegistryReplacement(t *testing.T) {
+	var logs bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&logs)
+	a, b := NewRegistry(), NewRegistry()
+	old := &probe{name: "probe", value: "OLD"}
+	fresh := &probe{name: "probe", value: " NEW "}
+	other := &probe{name: "other", value: "keep"}
+	a.Register(other)
+	a.Register(old)
+	b.Register(old)
+	a.Register(fresh)
+	if strings.Count(logs.String(), "\n") != 1 {
+		t.Fatal(logs.String())
+	}
+	defs := a.GetAvailableTools()
+	got := map[string]string{}
+	for _, d := range defs {
+		got[d.Name] = d.Description
+	}
+	if len(defs) != 2 || got["probe"] != " NEW " || got["other"] != "keep" || b.GetAvailableTools()[0].Description != "OLD" {
+		t.Fatal(defs)
+	}
+	a.Register(&probe{name: "fail", value: "private", err: errors.New("private")})
+	ctx := t.Context()
+	for _, name := range []string{"fail", "private"} {
+		f := a.Execute(ctx, schema.ToolCall{ID: "F", Name: name})
+		if !f.IsError || f.ToolCallID != "F" || f.Output == "" || strings.Contains(f.Output+logs.String(), "private") {
+			t.Fatal(f)
+		}
+	}
+	raw := "  { } "
+	call := schema.ToolCall{ID: "G", Name: "probe", Arguments: json.RawMessage(raw)}
+	if g := a.Execute(ctx, call); g != (schema.ToolResult{ToolCallID: "G", Output: " NEW "}) || fresh.ctx != ctx || fresh.args != raw || fresh.calls != 1 || old.calls != 0 {
+		t.Fatal(g)
+	}
+	if b.Execute(ctx, call).Output != "OLD" || a.Execute(ctx, schema.ToolCall{Name: "other"}).Output != "keep" {
+		t.Fatal("registry isolation")
 	}
 }
