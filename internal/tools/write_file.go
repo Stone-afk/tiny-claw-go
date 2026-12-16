@@ -111,27 +111,29 @@ func (t *WriteFileTool) Definition() schema.ToolDefinition {
 
 // The caller owns a stable private directory. Check each component as a
 // final component so Lstat never follows a previously unchecked link.
-func (t *WriteFileTool) writable(path string) bool {
+func writablePath(root interface {
+	Lstat(string) (os.FileInfo, error)
+}, path string, allowMissing bool) (os.FileInfo, bool) {
 	if !validPath(path) || !fs.ValidPath(path) || path == "." || strings.ContainsAny(path, "\\\x00") {
-		return false
+		return nil, false
 	}
 	for i := 0; i <= len(path); i++ {
 		if i < len(path) && path[i] != '/' {
 			continue
 		}
-		info, err := t.root.Lstat(path[:i])
+		info, err := root.Lstat(path[:i])
 		if err != nil {
-			return errors.Is(err, fs.ErrNotExist)
+			return nil, allowMissing && errors.Is(err, fs.ErrNotExist)
 		}
 		if i == len(path) {
 			stat, ok := info.Sys().(*syscall.Stat_t)
-			return info.Mode().IsRegular() && ok && stat.Nlink == 1
+			return info, info.Mode().IsRegular() && ok && stat.Nlink == 1
 		}
 		if !info.IsDir() {
-			return false
+			return nil, false
 		}
 	}
-	return false
+	return nil, false
 }
 
 func (t *WriteFileTool) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -140,7 +142,7 @@ func (t *WriteFileTool) Execute(ctx context.Context, raw json.RawMessage) (strin
 	}
 	args := stringFields(raw, "path", "content")
 	path := args["path"]
-	if !t.writable(path) {
+	if _, ok := writablePath(t.root, path, true); !ok {
 		return "", errors.New("invalid write request")
 	}
 	if err := ctx.Err(); err != nil {

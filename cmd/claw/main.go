@@ -224,6 +224,9 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	if config.protocol == "" && len(args) == 0 {
+		if os.Getenv("CLAW_LOCAL_DEMO") == "edit" {
+			return runEdit(ctx, demoFiles(), tools.NewRegistry(), os.Stdout)
+		}
 		if os.Getenv("CLAW_LOCAL_DEMO") == "1" {
 			return runLocal(ctx, demoFiles(), versionOnly, os.Stdout)
 		}

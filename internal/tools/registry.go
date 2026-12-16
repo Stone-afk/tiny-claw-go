@@ -54,6 +54,14 @@ func (r registry) Execute(ctx context.Context, call schema.ToolCall) schema.Tool
 	out, err := tool.Execute(ctx, call.Arguments)
 	if err != nil {
 		result.Output = "tool execution failed"
+		if call.Name == "edit_file" {
+			switch err {
+			case errAmbiguous:
+				result.Output = "请补充上下文"
+			case errNoMatch:
+				result.Output = "请重新读取文件"
+			}
+		}
 		return result
 	}
 	result.Output, result.IsError = out, false

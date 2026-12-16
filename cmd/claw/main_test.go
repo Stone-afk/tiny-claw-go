@@ -480,6 +480,12 @@ func TestDemoLifecycle(t *testing.T) {
 }
 
 func TestWeatherBatch(t *testing.T) {
+	for _, demo := range []string{"1", "edit"} {
+		t.Run(demo, func(t *testing.T) { testWeatherBatch(t, demo) })
+	}
+}
+
+func testWeatherBatch(t *testing.T, demo string) {
 	binary := measuredCLI(t)
 	for _, protocol := range []string{"openai", "anthropic"} {
 		for _, bad := range []bool{false, true} {
@@ -561,10 +567,10 @@ func TestWeatherBatch(t *testing.T) {
 				cmd := exec.Command(binary)
 				cmd.Dir = dir
 				cov := t.TempDir()
-				cmd.Env = append(cliTestEnv(), "GOCOVERDIR="+cov, "CLAW_LOCAL_DEMO=1", "LLM_PROTOCOL="+protocol, "LLM_BASE_URL="+server.URL)
+				cmd.Env = append(cliTestEnv(), "GOCOVERDIR="+cov, "CLAW_LOCAL_DEMO="+demo, "LLM_PROTOCOL="+protocol, "LLM_BASE_URL="+server.URL)
 				out, err := cmd.CombinedOutput()
 				server.Close()
-				checkLocalCounts(t, cov, 0, 0)
+				checkLocalCounts(t, cov, 0, 0, 0)
 				if data, e := os.ReadFile(filepath.Join(dir, "hello.txt")); e != nil || string(data) != "FORBIDDEN" {
 					t.Fatal("target changed")
 				}
@@ -630,7 +636,7 @@ func measuredCLI(t *testing.T) string {
 	return bin
 }
 
-func checkLocalCounts(t *testing.T, dir string, read, local int) {
+func checkLocalCounts(t *testing.T, dir string, read, local, edit int) {
 	t.Helper()
 	profile := filepath.Join(dir, "counts")
 	if b, err := exec.Command("go", "tool", "covdata", "textfmt", "-i="+dir, "-o="+profile).CombinedOutput(); err != nil {
@@ -657,8 +663,9 @@ func checkLocalCounts(t *testing.T, dir string, read, local int) {
 	}
 	for file, probes := range map[string]map[string]int{
 		"read_file.go":  {"func NewReadFileTool(": read, "func (t *ReadFileTool) Execute(": read, "t.root.OpenFile(": read},
-		"write_file.go": {"func NewWriteFileTool(": local, "func (t *WriteFileTool) Execute(": local, "t.root.WriteFile(": local},
-		"bash.go":       {"func NewBashToolWithRunner(": local, "func (t *BashTool) ExecutePreview(": local, "func RunLocalBash(": local, "exec.CommandContext(": local, "func runCommand(": local},
+		"edit_file.go":  {"func NewEditFileTool(": edit, "func (t *EditFileTool) Execute(": edit},
+		"write_file.go": {"func NewWriteFileTool(": local + edit, "func (t *WriteFileTool) Execute(": local + edit, "t.root.WriteFile(": local + edit},
+		"bash.go":       {"func NewBashToolWithRunner(": local + edit, "func (t *BashTool) ExecutePreview(": local, "func RunLocalBash(": local, "exec.CommandContext(": local, "func runCommand(": local},
 	} {
 		src, err := os.ReadFile(filepath.Join("../../internal/tools", file))
 		if err != nil {
@@ -675,12 +682,12 @@ func checkLocalCounts(t *testing.T, dir string, read, local int) {
 			}
 		}
 	}
-	t.Logf("checked read constructor/execute/open=%d write and bash constructors/executions, target write and command=%d", read, local)
+	t.Logf("checked read=%d write=%d bash execution=%d edit=%d", read, local+edit, local, edit)
 }
 
 func TestLocalEntry(t *testing.T) {
 	binary := measuredCLI(t)
-	for _, v := range []string{"", "0", "true", " 1", "1 ", "1"} {
+	for _, v := range []string{"", "0", "true", " 1", "1 ", "1", "edit"} {
 		for _, args := range [][]string{nil, {""}, {"a", "b"}} {
 			t.Run(fmt.Sprintf("switch=%q/argc=%d", v, len(args)), func(t *testing.T) {
 				dir := t.TempDir()
@@ -694,7 +701,7 @@ func TestLocalEntry(t *testing.T) {
 				}
 				switch {
 				case len(args) > 0:
-					checkLocalCounts(t, dir, 0, 0)
+					checkLocalCounts(t, dir, 0, 0, 0)
 					want := "tiny-claw-go 启动\n"
 					if text := strings.Join(args, " "); text != "" {
 						want += text + "\n"
@@ -702,10 +709,15 @@ func TestLocalEntry(t *testing.T) {
 					if out != want {
 						t.Fatal(out)
 					}
+				case v == "edit":
+					checkLocalCounts(t, dir, 1, 0, 1)
+					if out != "tiny-claw-go 启动\n"+expectedPorts {
+						t.Fatal(out)
+					}
 				case v == "1":
-					checkLocalCounts(t, dir, 1, 1)
+					checkLocalCounts(t, dir, 1, 1, 0)
 				default:
-					checkLocalCounts(t, dir, 1, 0)
+					checkLocalCounts(t, dir, 1, 0, 0)
 					if !demoOutput.MatchString(out) {
 						t.Fatal(out)
 					}
@@ -720,7 +732,7 @@ func TestLocalEntry(t *testing.T) {
 		if err == nil || out != "tiny-claw-go 启动\n" {
 			t.Fatal(out, err)
 		}
-		checkLocalCounts(t, dir, 0, 0)
+		checkLocalCounts(t, dir, 0, 0, 0)
 	}
 	env = append(env, "GOCOVERDIR="+t.TempDir())
 	version, err := exec.Command("go", "version").Output()
