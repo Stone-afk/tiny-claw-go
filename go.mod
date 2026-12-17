@@ -4,6 +4,7 @@ go 1.25.0
 
 require (
 	github.com/anthropics/anthropic-sdk-go v1.30.0
+	github.com/larksuite/oapi-sdk-go/v3 v3.5.3
 	github.com/openai/openai-go/v3 v3.30.0
 	go.yaml.in/yaml/v3 v3.0.5
 )
