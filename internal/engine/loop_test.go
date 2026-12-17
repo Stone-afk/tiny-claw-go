@@ -173,3 +173,22 @@ func TestBatchExit(t *testing.T) {
 		})
 	}
 }
+
+func TestPreCanceledSkipsPrompt(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	e := NewAgentEngine(providerFunc(func([]schema.Message, []schema.ToolDefinition) (*schema.Message, error) {
+		t.Fatal("unexpected model request")
+		return nil, nil
+	}), registryStub{
+		definitions: func() []schema.ToolDefinition { t.Fatal("unexpected tool lookup"); return nil },
+		execute: func(context.Context, schema.ToolCall) schema.ToolResult {
+			t.Error("unexpected tool execution")
+			return schema.ToolResult{}
+		},
+	}, t.TempDir(), true)
+	e.buildPrompt = func(string) schema.Message { t.Fatal("unexpected prompt load"); return schema.Message{} }
+	if err := e.Run(ctx, "", nil); err != context.Canceled {
+		t.Fatalf("got %v", err)
+	}
+}

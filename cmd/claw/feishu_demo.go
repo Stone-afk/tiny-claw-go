@@ -32,7 +32,7 @@ func (readmeModel) Generate(_ context.Context, h []schema.Message, _ []schema.To
 // Exercise the SDK in memory. No listener, platform client or real credentials.
 func runFeishuDemo(ctx context.Context, out io.Writer) error {
 	return feishu.WithSample(func(registry tools.Registry) error {
-		agent := engine.NewAgentEngine(readmeModel{}, registry, "feishu-demo", false)
+		agent := engine.NewAgentEngine(readmeModel{}, registry, "", false)
 		var sent strings.Builder
 		var mu sync.Mutex
 		bot, err := feishu.NewBot(ctx, "local-test", "", 5*time.Second, agent, func(_ context.Context, id, text string) error {

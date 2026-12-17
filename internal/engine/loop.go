@@ -7,6 +7,7 @@ import (
 	"os"
 	"sync"
 
+	"github.com/stone/tiny-claw-go/internal/prompt"
 	"github.com/stone/tiny-claw-go/internal/provider"
 	"github.com/stone/tiny-claw-go/internal/schema"
 	"github.com/stone/tiny-claw-go/internal/tools"
@@ -16,20 +17,24 @@ const maxToolCalls = 8
 
 type AgentEngine struct {
 	provider       provider.LLMProvider
+	buildPrompt    func(string) schema.Message
 	registry       tools.Registry
 	WorkDir        string
 	EnableThinking bool
 }
 
 func NewAgentEngine(model provider.LLMProvider, registry tools.Registry, workDir string, enableThinking bool) *AgentEngine {
-	return &AgentEngine{provider: model, registry: registry, WorkDir: workDir, EnableThinking: enableThinking}
+	return &AgentEngine{buildPrompt: prompt.Build, provider: model, registry: registry, WorkDir: workDir, EnableThinking: enableThinking}
 }
 
 func (e *AgentEngine) Run(ctx context.Context, userPrompt string, reporter Reporter) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	logger := log.New(os.Stderr, "", log.LstdFlags)
 	logger.Printf("starting task work_dir=%q", e.WorkDir)
 	history := []schema.Message{
-		{Role: schema.RoleSystem, Content: "You are a helpful assistant. Use available tools when needed."},
+		e.buildPrompt(e.WorkDir),
 		{Role: schema.RoleUser, Content: userPrompt},
 	}
 	calls := 0

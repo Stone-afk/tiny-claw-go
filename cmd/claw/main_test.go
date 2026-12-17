@@ -1114,3 +1114,101 @@ func TestLocalVersionDeliveryFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIWorkspacePrompt(t *testing.T) {
+	bin := buildTestCLI(t)
+	dir := t.TempDir()
+	const input = "say \"hello\"\nnext"
+	put := func(name, text string) {
+		t.Helper()
+		file := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("AGENTS.md", "OUT")
+	put("config.local.yaml", "LLM_API_KEY: fake-key")
+	const base = "You are a helpful assistant. Use available tools when needed."
+	for _, present := range []bool{false, true} {
+		want := base
+		if present {
+			put("workspace/AGENTS.md", "IN")
+			longBody := "A1 自动提交\r\n\r\n---\r\n" + strings.Repeat("    检查\r\n", 800) + "END-A"
+
+			put("workspace/.claw/skills/a/nested/SKILL.md", "---\nname: alpha\ndescription: second\n---\nB1")
+			put("workspace/.claw/skills/a-b/SKILL.md", "---\nname: zebra\ndescription: first\n---\n"+longBody)
+			want += "\n\nProject rules:\nIN\n\nSkill: zebra\nDescription: first\n" + longBody + "\n\nSkill: alpha\nDescription: second\nB1"
+		}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Messages []struct{ Role, Content string }
+				Tools    []struct{ Function struct{ Name string } }
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			m := body.Messages
+			if len(m) != 2 || m[0].Role != "system" || m[0].Content != want || m[1].Role != "user" || m[1].Content != input {
+				t.Errorf("messages: %#v", m)
+			}
+			if len(body.Tools) != 1 || body.Tools[0].Function.Name != "get_weather" {
+				t.Errorf("tools: %#v", body.Tools)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"answer"}}]}`)
+		}))
+		cmd := exec.Command(bin, input)
+		cmd.Dir = dir
+		cmd.Env = append(cliTestEnv(), "LLM_PROTOCOL=openai", "LLM_BASE_URL="+server.URL)
+		out, err := cmd.CombinedOutput()
+		server.Close()
+		if err != nil || !bytes.Contains(out, []byte("answer")) || bytes.Contains(out, []byte("tool_seq=")) {
+			t.Fatalf("%v: %s", err, out)
+		}
+		for _, marker := range []string{"自动提交", "A1", "END-A", "B1"} {
+			if bytes.Contains(out, []byte(marker)) {
+				t.Errorf("skill body marker %q leaked to terminal or logs", marker)
+			}
+		}
+		if !present {
+			if _, err := os.Stat(filepath.Join(dir, "workspace")); !os.IsNotExist(err) {
+				t.Fatal("missing workspace created")
+			}
+		}
+	}
+}
+
+func checkDemoIsolation(t *testing.T, bin, mode string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, label := range []string{"workspace", "read-demo", "local-demo", "feishu-demo", "."} {
+		path := filepath.Join(dir, label)
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "AGENTS.md"), []byte("DECOY"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command(bin)
+	cmd.Dir = dir
+	cmd.Env = append(cliTestEnv(), "CLAW_LOCAL_DEMO="+mode)
+	var logs bytes.Buffer
+	cmd.Stderr = &logs
+	out, err := cmd.Output()
+	if err != nil || !strings.Contains(logs.String(), `work_dir=""`) || strings.Contains(logs.String()+string(out), "DECOY") {
+		t.Fatalf("%v: %s %s", err, out, logs.String())
+	}
+	return string(out)
+}
+
+func TestTerminalDemoIsolation(t *testing.T) {
+	bin := buildTestCLI(t)
+	if out := checkDemoIsolation(t, bin, ""); !demoOutput.MatchString(out) {
+		t.Fatal(out)
+	}
+	checkDemoIsolation(t, bin, "1")
+}
