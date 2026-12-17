@@ -1135,10 +1135,12 @@ func TestCLIWorkspacePrompt(t *testing.T) {
 	for _, present := range []bool{false, true} {
 		want := base
 		if present {
-			put("workspace/AGENTS.md", "IN 自动提交")
+			put("workspace/AGENTS.md", "IN")
+			longBody := "A1 自动提交\r\n\r\n---\r\n" + strings.Repeat("    检查\r\n", 800) + "END-A"
+
 			put("workspace/.claw/skills/a/nested/SKILL.md", "---\nname: alpha\ndescription: second\n---\nB1")
-			put("workspace/.claw/skills/a-b/SKILL.md", "---\nname: zebra\ndescription: first\n---\nA1")
-			want += "\n\nProject rules:\nIN 自动提交\n\nSkill: zebra\nDescription: first\n\nSkill: alpha\nDescription: second"
+			put("workspace/.claw/skills/a-b/SKILL.md", "---\nname: zebra\ndescription: first\n---\n"+longBody)
+			want += "\n\nProject rules:\nIN\n\nSkill: zebra\nDescription: first\n" + longBody + "\n\nSkill: alpha\nDescription: second\nB1"
 		}
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var body struct {
@@ -1163,8 +1165,13 @@ func TestCLIWorkspacePrompt(t *testing.T) {
 		cmd.Env = append(cliTestEnv(), "LLM_PROTOCOL=openai", "LLM_BASE_URL="+server.URL)
 		out, err := cmd.CombinedOutput()
 		server.Close()
-		if err != nil || !bytes.Contains(out, []byte("answer")) || bytes.Contains(out, []byte("自动提交")) || bytes.Contains(out, []byte("tool_seq=")) {
+		if err != nil || !bytes.Contains(out, []byte("answer")) || bytes.Contains(out, []byte("tool_seq=")) {
 			t.Fatalf("%v: %s", err, out)
+		}
+		for _, marker := range []string{"自动提交", "A1", "END-A", "B1"} {
+			if bytes.Contains(out, []byte(marker)) {
+				t.Errorf("skill body marker %q leaked to terminal or logs", marker)
+			}
 		}
 		if !present {
 			if _, err := os.Stat(filepath.Join(dir, "workspace")); !os.IsNotExist(err) {

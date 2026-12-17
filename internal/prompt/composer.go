@@ -72,39 +72,50 @@ func appendSkills(rules *strings.Builder, root *os.Root) {
 	// Depth-first traversal can visit a/SKILL.md before a-b/SKILL.md.
 	slices.Sort(files)
 	for _, file := range files {
-		name, description := metadata(root, file)
-		if name != "" && description != "" {
-			fmt.Fprintf(rules, "\n\nSkill: %s\nDescription: %s", name, description)
-		}
+		appendSkill(rules, root, file)
 	}
 }
 
-func metadata(root *os.Root, file string) (string, string) {
+func appendSkill(rules *strings.Builder, root *os.Root, file string) {
 	f, err := root.Open(file)
 	if err != nil {
-		return "", ""
+		return
 	}
 	defer f.Close()
 	lines := bufio.NewReader(f)
 	first, err := lines.ReadString('\n')
 	if err != nil || (first != "---\n" && first != "---\r\n") {
-		return "", ""
+		return
 	}
 	var header strings.Builder
 	for {
 		line, err := lines.ReadString('\n')
 		if line == "---\n" || line == "---\r\n" || (line == "---" && err == io.EOF) {
-			var fields map[string]any
-			if yaml.Unmarshal([]byte(header.String()), &fields) != nil {
-				return "", ""
-			}
-			name, _ := fields["name"].(string)
-			description, _ := fields["description"].(string)
-			return strings.TrimSpace(name), strings.TrimSpace(description)
+			break
 		}
 		if err != nil {
-			return "", ""
+			return
 		}
 		header.WriteString(line)
+	}
+	var fields map[string]any
+	if yaml.Unmarshal([]byte(header.String()), &fields) != nil {
+		return
+	}
+	name, _ := fields["name"].(string)
+	description, _ := fields["description"].(string)
+	name, description = strings.TrimSpace(name), strings.TrimSpace(description)
+	if name == "" || description == "" {
+		return
+	}
+	// The header reader may already have buffered part of the body.
+	body, err := io.ReadAll(lines)
+	if err != nil {
+		return
+	}
+	fmt.Fprintf(rules, "\n\nSkill: %s\nDescription: %s", name, description)
+	if len(body) > 0 {
+		rules.WriteByte('\n')
+		rules.Write(body)
 	}
 }

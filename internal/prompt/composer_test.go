@@ -37,7 +37,7 @@ func TestBuildOrdersFullPathsAndSkipsInvalidSkills(t *testing.T) {
 	} {
 		write(t, dir, ".claw/skills/"+file, data)
 	}
-	want := base + "\n\nProject rules:\n项目约定\n\nSkill: zebra\nDescription: first: 中文\n\nSkill: alpha\nDescription: second"
+	want := base + "\n\nProject rules:\n项目约定\n\nSkill: zebra\nDescription: first: 中文\nbody\n\nSkill: alpha\nDescription: second\nsecret"
 	if got := Build(dir); got.Role != schema.RoleSystem || got.Content != want {
 		t.Fatalf("got %#v, want %q", got, want)
 	}
@@ -84,7 +84,7 @@ func TestInvalidSourcesLeaveWorkspaceIntact(t *testing.T) {
 	const valid = "---\nname: shared\ndescription: valid\n---\nbody"
 	for name, data := range map[string]string{
 		"a/SKILL.md":               valid,
-		"b/SKILL.md":               strings.Replace(valid, "valid", "second", 1),
+		"b/SKILL.md":               strings.NewReplacer("valid", "second", "body", "other").Replace(valid),
 		"duplicate/SKILL.md":       strings.Replace(valid, "name:", "name: first\nname:", 1),
 		"integer/SKILL.md":         strings.Replace(valid, "shared", "123", 1),
 		"list/SKILL.md":            strings.Replace(valid, "valid", "[desc]", 1),
@@ -139,15 +139,36 @@ func TestInvalidSourcesLeaveWorkspaceIntact(t *testing.T) {
 		return state
 	}
 	before := snapshot()
-	want := base + "\n\nSkill: shared\nDescription: valid\n\nSkill: shared\nDescription: second"
+	want := base + "\n\nSkill: shared\nDescription: valid\nbody\n\nSkill: shared\nDescription: second\nother"
 	if _, err := os.ReadFile(blocked); err == nil {
 		t.Log("privileged process can read mode 000")
-		want += "\n\nSkill: shared\nDescription: valid"
+		want += "\n\nSkill: shared\nDescription: valid\nbody"
 	}
 	if got := Build(dir).Content; got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
 	if !reflect.DeepEqual(before, snapshot()) {
 		t.Fatal("workspace changed")
+	}
+}
+
+func TestConcurrentSkillBodies(t *testing.T) {
+	for _, marker := range []string{"left", "right"} {
+		t.Run(marker, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			const header = "---\nname: shared\ndescription: steps\n---"
+			const entry = "\n\nSkill: shared\nDescription: steps"
+			body := "\n  " + marker + "\n---\n日本語\n\n" + strings.Repeat("    x", 2000) + "\n"
+			write(t, dir, ".claw/skills/a/SKILL.md", header+"\n"+body)
+			write(t, dir, ".claw/skills/b/SKILL.md", header)
+			write(t, dir, ".claw/skills/c/SKILL.md", header+"\n"+marker)
+			want := base + entry + "\n" + body + entry + entry + "\n" + marker
+			for range 10 {
+				if got := Build(dir).Content; got != want {
+					t.Fatalf("wrong bodies in %s: got %d bytes, want %d", marker, len(got), len(want))
+				}
+			}
+		})
 	}
 }

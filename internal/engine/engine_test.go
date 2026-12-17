@@ -369,23 +369,29 @@ func TestWorkspaceSnapshotPerRun(t *testing.T) {
 			if err := os.MkdirAll(dir+"/.claw/skills", 0700); err != nil {
 				t.Fatal(err)
 			}
-			update := func(version string) {
+			versions := []struct{ rules, body string }{
+				{"V1", "body-one"}, {"V2", "body-two"}, {"V2", "body-three"},
+			}
+			update := func(i int) {
 				t.Helper()
-				for path, text := range map[string]string{
-					"AGENTS.md":             "rule-" + version,
-					".claw/skills/SKILL.md": "---\nname: demo\ndescription: skill-" + version + "\n---\nprivate-body",
-				} {
-					if err := os.WriteFile(dir+"/"+path, []byte(text), 0600); err != nil {
+				v := versions[i]
+				if i == 0 || v.rules != versions[i-1].rules {
+					if err := os.WriteFile(dir+"/AGENTS.md", []byte("rule-"+v.rules), 0600); err != nil {
 						t.Fatal(err)
 					}
 				}
+				data := "---\nname: demo\ndescription: skill-" + v.rules + "\n---\n" + v.body
+				if err := os.WriteFile(dir+"/.claw/skills/SKILL.md", []byte(data), 0600); err != nil {
+					t.Fatal(err)
+				}
 			}
-			update("V1")
+			update(0)
+			loads := 0
 			var histories [][]schema.Message
 			model := providerFunc(func(h []schema.Message, defs []schema.ToolDefinition) (*schema.Message, error) {
 				histories = append(histories, append([]schema.Message(nil), h...))
-				if len(histories) == 1 {
-					update("V2")
+				if len(histories) == 1 && loads < len(versions) {
+					update(loads)
 				}
 				reply := &schema.Message{Role: schema.RoleAssistant, Content: "ok"}
 				if len(defs) > 0 && len(h) <= 3 {
@@ -398,14 +404,13 @@ func TestWorkspaceSnapshotPerRun(t *testing.T) {
 				execute:     func(context.Context, schema.ToolCall) schema.ToolResult { return schema.ToolResult{Output: "result"} },
 			}
 			e := NewAgentEngine(model, reg, dir, thinking)
-			loads := 0
 			build := e.buildPrompt
 			e.buildPrompt = func(dir string) schema.Message { loads++; return build(dir) }
 			roundSize := 1
 			if thinking {
 				roundSize = 2
 			}
-			for i, input := range []string{"say \"hello\"\nnext", ""} {
+			for i, input := range []string{"say \"hello\"\nnext", "", "refresh"} {
 				histories = nil
 				if err := e.Run(t.Context(), input, nil); err != nil {
 					t.Fatal(err)
@@ -427,8 +432,9 @@ func TestWorkspaceSnapshotPerRun(t *testing.T) {
 					}
 				}
 				content := histories[0][0].Content
-				want := []string{"V1", "V2"}[i]
-				if !strings.Contains(content, "rule-"+want) || !strings.Contains(content, "skill-"+want) || strings.Contains(content, []string{"V2", "V1"}[i]) || strings.Contains(content, "private-body") {
+				v := versions[i]
+				want := "\n\nProject rules:\nrule-" + v.rules + "\n\nSkill: demo\nDescription: skill-" + v.rules + "\n" + v.body
+				if !strings.HasSuffix(content, want) || strings.Count(content, "body-") != 1 {
 					t.Fatal(content)
 				}
 			}
