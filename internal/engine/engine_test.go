@@ -361,3 +361,77 @@ func (*messageRecorder) OnThinking(context.Context)                         {}
 func (*messageRecorder) OnToolCall(context.Context, string, string)         {}
 func (*messageRecorder) OnToolResult(context.Context, string, string, bool) {}
 func (r *messageRecorder) OnMessage(_ context.Context, text string)         { r.WriteString(text + "\n") }
+
+func TestWorkspaceSnapshotPerRun(t *testing.T) {
+	for _, thinking := range []bool{false, true} {
+		t.Run(map[bool]string{false: "action", true: "thinking"}[thinking], func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.MkdirAll(dir+"/.claw/skills", 0700); err != nil {
+				t.Fatal(err)
+			}
+			update := func(version string) {
+				t.Helper()
+				for path, text := range map[string]string{
+					"AGENTS.md":             "rule-" + version,
+					".claw/skills/SKILL.md": "---\nname: demo\ndescription: skill-" + version + "\n---\nprivate-body",
+				} {
+					if err := os.WriteFile(dir+"/"+path, []byte(text), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			update("V1")
+			var histories [][]schema.Message
+			model := providerFunc(func(h []schema.Message, defs []schema.ToolDefinition) (*schema.Message, error) {
+				histories = append(histories, append([]schema.Message(nil), h...))
+				if len(histories) == 1 {
+					update("V2")
+				}
+				reply := &schema.Message{Role: schema.RoleAssistant, Content: "ok"}
+				if len(defs) > 0 && len(h) <= 3 {
+					reply.ToolCalls = []schema.ToolCall{{ID: "id", Name: "demo"}}
+				}
+				return reply, nil
+			})
+			reg := registryStub{
+				definitions: func() []schema.ToolDefinition { return []schema.ToolDefinition{{Name: "demo"}} },
+				execute:     func(context.Context, schema.ToolCall) schema.ToolResult { return schema.ToolResult{Output: "result"} },
+			}
+			e := NewAgentEngine(model, reg, dir, thinking)
+			loads := 0
+			build := e.buildPrompt
+			e.buildPrompt = func(dir string) schema.Message { loads++; return build(dir) }
+			roundSize := 1
+			if thinking {
+				roundSize = 2
+			}
+			for i, input := range []string{"say \"hello\"\nnext", ""} {
+				histories = nil
+				if err := e.Run(t.Context(), input, nil); err != nil {
+					t.Fatal(err)
+				}
+				if loads != i+1 || len(histories) != 2*roundSize {
+					t.Fatalf("loads=%d calls=%d", loads, len(histories))
+				}
+				for j, h := range histories {
+					if len(h) < 2 || h[0].Role != schema.RoleSystem || !reflect.DeepEqual(h[1], schema.Message{Role: schema.RoleUser, Content: input}) || !reflect.DeepEqual(h[:2], histories[0][:2]) {
+						t.Fatalf("history %d: %#v", j, h)
+					}
+					for _, m := range h[1:] {
+						if m.Role == schema.RoleSystem {
+							t.Fatal("duplicate system")
+						}
+					}
+					if j == roundSize && (h[len(h)-1].ToolCallID != "id" || h[len(h)-1].Content != "result") {
+						t.Fatal("missing observation")
+					}
+				}
+				content := histories[0][0].Content
+				want := []string{"V1", "V2"}[i]
+				if !strings.Contains(content, "rule-"+want) || !strings.Contains(content, "skill-"+want) || strings.Contains(content, []string{"V2", "V1"}[i]) || strings.Contains(content, "private-body") {
+					t.Fatal(content)
+				}
+			}
+		})
+	}
+}

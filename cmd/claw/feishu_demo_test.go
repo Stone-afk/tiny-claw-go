@@ -14,3 +14,10 @@ func TestFeishuDemo(t *testing.T) {
 		t.Fatal(out.String())
 	}
 }
+
+func TestFeishuDemoIsolation(t *testing.T) {
+	out := checkDemoIsolation(t, buildTestCLI(t), "feishu")
+	if out != "tiny-claw-go 启动\nchat_test_A 开始 read_file\nchat_test_A read_file 成功\nchat_test_A demo-release=blue\n" {
+		t.Fatal(out)
+	}
+}

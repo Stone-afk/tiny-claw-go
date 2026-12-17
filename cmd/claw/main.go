@@ -246,7 +246,7 @@ func run(ctx context.Context, args []string) error {
 			return runLocal(ctx, demoFiles(), versionOnly, os.Stdout)
 		}
 		return withDemo(demoFiles(), func(_ string, r tools.Registry) error {
-			return runTerminal(ctx, engine.NewAgentEngine(&mockProvider{}, r, "read-demo", true), "一次读取 a.txt、b.txt、c.txt 并按序返回内容")
+			return runTerminal(ctx, engine.NewAgentEngine(&mockProvider{}, r, "", true), "一次读取 a.txt、b.txt、c.txt 并按序返回内容")
 		})
 	}
 	_, err = os.Getwd()
@@ -271,7 +271,7 @@ func run(ctx context.Context, args []string) error {
 			input = "北京今天天气怎么样，适合跑步吗？"
 		}
 	}
-	return runTerminal(ctx, engine.NewAgentEngine(model, registry, "cli", config.protocol == ""), input)
+	return runTerminal(ctx, engine.NewAgentEngine(model, registry, "./workspace", config.protocol == ""), input)
 }
 
 func main() {
@@ -495,7 +495,7 @@ func runLocal(ctx context.Context, fs demoFS, runner tools.BashRunner, dst io.Wr
 	for _, tool := range []tools.BaseTool{reader, writer, bash} {
 		d.Register(checkedTool{tool, d})
 	}
-	if err := engine.NewAgentEngine(d, d, "local-demo", false).Run(ctx, "写入、读回并查询 Go 版本", nil); err != nil {
+	if err := engine.NewAgentEngine(d, d, "", false).Run(ctx, "写入、读回并查询 Go 版本", nil); err != nil {
 		// Cancellation can stop the loop before Generate reports the safe diagnostic.
 		if ctx.Err() != nil && d.failure != nil {
 			return errors.Join(d.failure, ctx.Err())
