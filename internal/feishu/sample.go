@@ -10,7 +10,7 @@ import (
 
 // WithSample owns a private read-only demo registry until run returns.
 // The caller must join all bot tasks before returning.
-func WithSample(run func(tools.Registry) error) (err error) {
+func WithSample(run func(string, tools.Registry) error) (err error) {
 	root, err := os.MkdirTemp("", "claw-feishu-")
 	if err != nil {
 		return err
@@ -26,5 +26,5 @@ func WithSample(run func(tools.Registry) error) (err error) {
 	defer func() { err = errors.Join(err, reader.Close()) }()
 	registry := tools.NewRegistry()
 	registry.Register(reader)
-	return run(registry)
+	return run(root, registry)
 }

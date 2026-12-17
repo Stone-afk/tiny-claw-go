@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 
+	session "github.com/stone/tiny-claw-go/internal/context"
 	"github.com/stone/tiny-claw-go/internal/engine"
 )
 
@@ -27,6 +28,7 @@ func (r *terminalReporter) OnMessage(_ context.Context, text string) {
 
 func runTerminal(ctx context.Context, agent *engine.AgentEngine, prompt string) error {
 	r := &terminalReporter{}
-	err := agent.Run(ctx, prompt, r)
+	var sessions session.SessionManager
+	err := agent.Handle(ctx, sessions.GetOrCreate("terminal", agent.DefaultDir()), prompt, r)
 	return errors.Join(err, r.err)
 }

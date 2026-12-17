@@ -1199,7 +1199,11 @@ func checkDemoIsolation(t *testing.T, bin, mode string) string {
 	var logs bytes.Buffer
 	cmd.Stderr = &logs
 	out, err := cmd.Output()
-	if err != nil || !strings.Contains(logs.String(), `work_dir=""`) || strings.Contains(logs.String()+string(out), "DECOY") {
+	prefix := "tiny-claw-"
+	if mode == "feishu" {
+		prefix = "claw-feishu-"
+	}
+	if err != nil || !strings.Contains(logs.String(), `work_dir="`) || !strings.Contains(logs.String(), "/"+prefix) || strings.Contains(logs.String()+string(out), "DECOY") {
 		t.Fatalf("%v: %s %s", err, out, logs.String())
 	}
 	return string(out)

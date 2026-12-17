@@ -61,7 +61,7 @@ func TestReporterParallelPreviews(t *testing.T) {
 		return m, nil
 	})
 	r := &traceReporter{}
-	if err := NewAgentEngine(model, registry, "", true).Run(t.Context(), "prompt", r); err != nil {
+	if err := NewAgentEngine(model, registry, "", true).Handle(t.Context(), fresh(""), "prompt", r); err != nil {
 		t.Fatal(err)
 	}
 	got := r.events

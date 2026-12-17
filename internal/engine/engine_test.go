@@ -90,7 +90,7 @@ func TestToolResultReturnsToProvider(t *testing.T) {
 	defer func() { os.Stderr = previousStderr; stderrReader.Close(); stderrWriter.Close() }()
 	e := NewAgentEngine(model, registry, "/work", false)
 	var output bytes.Buffer
-	if err := e.Run(context.Background(), "prompt", &messageRecorder{&output}); err != nil {
+	if err := e.Handle(context.Background(), fresh(e.DefaultDir()), "prompt", &messageRecorder{&output}); err != nil {
 		t.Fatal(err)
 	}
 	stderrWriter.Close()
@@ -122,7 +122,7 @@ func TestDirectReplyAndFreshHistory(t *testing.T) {
 	}}, "/work", false)
 	var output bytes.Buffer
 	for i := 0; i < 2; i++ {
-		if err := e.Run(context.Background(), "", &messageRecorder{&output}); err != nil {
+		if err := e.Handle(context.Background(), fresh(e.DefaultDir()), "", &messageRecorder{&output}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -147,7 +147,7 @@ func TestInvalidProviderReplies(t *testing.T) {
 				t.Fatal("unexpected dispatch")
 				return schema.ToolResult{}
 			}}, "/work", false)
-			err := e.Run(context.Background(), "prompt", nil)
+			err := e.Handle(context.Background(), fresh(e.DefaultDir()), "prompt", nil)
 			if err == nil || tt.err != nil && !errors.Is(err, cause) {
 				t.Fatalf("error=%v", err)
 			}
@@ -170,7 +170,7 @@ func TestCancellationStopsDispatch(t *testing.T) {
 			cancel()
 			return schema.ToolResult{ToolCallID: c.ID}
 		}}, "/work", false)
-		err := e.Run(ctx, "prompt", nil)
+		err := e.Handle(ctx, fresh(e.DefaultDir()), "prompt", nil)
 		cancel()
 		want := 1
 		if before {
@@ -190,7 +190,7 @@ func TestToolCallLimitStopsExecution(t *testing.T) {
 		executed++
 		return schema.ToolResult{ToolCallID: c.ID}
 	}}, "/work", false)
-	if err := e.Run(context.Background(), "repeat", nil); err == nil || executed != 8 {
+	if err := e.Handle(context.Background(), fresh(e.DefaultDir()), "repeat", nil); err == nil || executed != 8 {
 		t.Fatalf("executed=%d err=%v", executed, err)
 	}
 }
@@ -255,8 +255,12 @@ func TestOptionalPlanning(t *testing.T) {
 			}
 			e := NewAgentEngine(model, registry, "/work", tt.enabled)
 			var output bytes.Buffer
-			if err := e.Run(context.Background(), "input", &messageRecorder{&output}); err != nil {
+			s := fresh(e.DefaultDir())
+			if err := e.Handle(context.Background(), s, "input", &messageRecorder{&output}); err != nil {
 				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(s.GetWorkingMemory(0), append(want[1:], assistant("done"))) {
+				t.Fatal(s.GetWorkingMemory(0))
 			}
 			wantRequests := 2
 			if tt.enabled {
@@ -284,7 +288,7 @@ func TestPlanningStageErrors(t *testing.T) {
 				executions++
 				return schema.ToolResult{}
 			}}, "/work", true)
-			err := e.Run(context.Background(), "input", nil)
+			err := e.Handle(context.Background(), fresh(e.DefaultDir()), "input", nil)
 			wantRequests := 1
 			if stage == "Action" {
 				wantRequests = 2
@@ -348,7 +352,7 @@ func TestRealDispatchAndBudget(t *testing.T) {
 			return reply, nil
 		})
 		e := NewAgentEngine(model, r, dir, false)
-		err := e.Run(t.Context(), "test", nil)
+		err := e.Handle(t.Context(), fresh(e.DefaultDir()), "test", nil)
 		if rounds != 2 || len(r.results) != 8 || (err != nil) != ninth || ninth && !strings.Contains(err.Error(), "limit") {
 			t.Fatal(rounds, len(r.results), err)
 		}
@@ -412,7 +416,7 @@ func TestWorkspaceSnapshotPerRun(t *testing.T) {
 			}
 			for i, input := range []string{"say \"hello\"\nnext", "", "refresh"} {
 				histories = nil
-				if err := e.Run(t.Context(), input, nil); err != nil {
+				if err := e.Handle(t.Context(), fresh(e.DefaultDir()), input, nil); err != nil {
 					t.Fatal(err)
 				}
 				if loads != i+1 || len(histories) != 2*roundSize {

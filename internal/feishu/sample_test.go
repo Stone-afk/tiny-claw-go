@@ -8,7 +8,7 @@ import (
 )
 
 func TestSampleReadOnly(t *testing.T) {
-	err := WithSample(func(r tools.Registry) error {
+	err := WithSample(func(dir string, r tools.Registry) error {
 		if defs := r.GetAvailableTools(); len(defs) != 1 || defs[0].Name != "read_file" {
 			t.Fatalf("tools: %v", defs)
 		}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	larkevent "github.com/larksuite/oapi-sdk-go/v3/event"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
 	im "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
+	session "github.com/stone/tiny-claw-go/internal/context"
 	"github.com/stone/tiny-claw-go/internal/engine"
 )
 
@@ -34,10 +36,23 @@ type Bot struct {
 func (b *Bot) Wait() { b.tasks.Wait() }
 
 func NewBot(service context.Context, token, encryptKey string, timeout time.Duration, agent *engine.AgentEngine, send Sender) (*Bot, error) {
+	return newBot(service, token, encryptKey, timeout, agent, send, nil)
+}
+
+// NewBotForWorkspaces accepts only chats in the trusted directory mapping.
+func NewBotForWorkspaces(service context.Context, token, encryptKey string, timeout time.Duration, agent *engine.AgentEngine, send Sender, dirs map[string]string) (*Bot, error) {
+	if len(dirs) == 0 {
+		return nil, errors.New("missing chat workspaces")
+	}
+	return newBot(service, token, encryptKey, timeout, agent, send, maps.Clone(dirs))
+}
+
+func newBot(service context.Context, token, encryptKey string, timeout time.Duration, agent *engine.AgentEngine, send Sender, dirs map[string]string) (*Bot, error) {
 	if strings.TrimSpace(token) == "" || timeout <= 0 || agent == nil || send == nil || service == nil {
 		return nil, errors.New("invalid Feishu configuration")
 	}
 	b := &Bot{}
+	var sessions session.SessionManager
 	var sequence atomic.Uint64
 	events := dispatcher.NewEventDispatcher(token, encryptKey)
 	events.OnP2MessageReceiveV1(func(_ context.Context, e *im.P2MessageReceiveV1) error {
@@ -59,11 +74,20 @@ func NewBot(service context.Context, token, encryptKey string, timeout time.Dura
 		if !validPayload(nested) || json.Unmarshal(nested, &content) != nil || strings.TrimSpace(content.Text) == "" {
 			return nil
 		}
+		dir := agent.DefaultDir()
+		if dirs != nil {
+			dir = dirs[*m.ChatId]
+			if dir == "" {
+				return nil
+			}
+		}
+		s := sessions.GetOrCreate(*m.ChatId, dir)
 		reporter := &FeishuReporter{chatID: *m.ChatId, send: send, runID: sequence.Add(1)}
+		ctx, cancel := context.WithTimeout(service, timeout)
+		run := agent.Enqueue(ctx, s, content.Text, reporter)
 		b.tasks.Go(func() {
-			ctx, cancel := context.WithTimeout(service, timeout)
 			defer cancel()
-			if err := agent.Run(ctx, content.Text, reporter); err != nil {
+			if err := run(); err != nil {
 				log.Printf("feishu run failed run=%d error=%T context=%v", reporter.runID, err, ctx.Err())
 			}
 		})

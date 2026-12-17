@@ -49,8 +49,8 @@ func TestReporterMetadataPrivacy(t *testing.T) {
 		}
 		return m, nil
 	})
-	err = WithSample(func(r tools.Registry) error {
-		b, err := NewBot(t.Context(), "test-token", "", time.Minute, engine.NewAgentEngine(model, r, "sample", true),
+	err = WithSample(func(dir string, r tools.Registry) error {
+		b, err := NewBot(t.Context(), "test-token", "", time.Minute, engine.NewAgentEngine(model, r, dir, true),
 			func(_ context.Context, _, text string) error {
 				sent = append(sent, text)
 				if text == "done" {

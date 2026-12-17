@@ -71,7 +71,8 @@ func TestActionBatch(t *testing.T) {
 					return &schema.Message{Role: schema.RoleAssistant}, nil
 				})
 				done := make(chan error, 1)
-				go func() { done <- NewAgentEngine(model, registry, "", false).Run(ctx, "prompt", nil) }()
+				s := fresh("")
+				go func() { done <- NewAgentEngine(model, registry, "", false).Handle(ctx, s, "prompt", nil) }()
 				synctest.Wait()
 				if tc.parallel {
 					seen := map[string]bool{}
@@ -98,6 +99,13 @@ func TestActionBatch(t *testing.T) {
 				}
 				if len(done) != 1 {
 					t.Fatal("Run did not finish")
+				}
+				expected := append([]schema.Message{user("prompt"), action}, want...)
+				if len(want) > 0 {
+					expected = append(expected, assistant(""))
+				}
+				if !reflect.DeepEqual(s.GetWorkingMemory(0), expected) {
+					t.Fatalf("stored batch: %+v", s.GetWorkingMemory(0))
 				}
 				if err := <-done; err != nil || rounds != 1+min(1, len(want)) {
 					t.Fatalf("rounds=%d err=%v", rounds, err)
@@ -149,7 +157,8 @@ func TestBatchExit(t *testing.T) {
 					return schema.ToolResult{}
 				}}
 				done := make(chan error, 1)
-				go func() { done <- NewAgentEngine(model, registry, "", false).Run(ctx, "prompt", nil) }()
+				s := fresh("")
+				go func() { done <- NewAgentEngine(model, registry, "", false).Handle(ctx, s, "prompt", nil) }()
 				synctest.Wait()
 				if len(started) != tc.count {
 					t.Fatalf("started %d, want %d", len(started), tc.count)
@@ -165,6 +174,9 @@ func TestBatchExit(t *testing.T) {
 				synctest.Wait()
 				if len(done) != 1 || rounds != 1 {
 					t.Fatalf("done=%d rounds=%d", len(done), rounds)
+				}
+				if h := s.GetWorkingMemory(0); !reflect.DeepEqual(h, []schema.Message{user("prompt")}) {
+					t.Fatalf("partial batch: %+v", h)
 				}
 				if err := <-done; err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("got %v, want %s", err, tc.wantErr)
@@ -188,7 +200,7 @@ func TestPreCanceledSkipsPrompt(t *testing.T) {
 		},
 	}, t.TempDir(), true)
 	e.buildPrompt = func(string) schema.Message { t.Fatal("unexpected prompt load"); return schema.Message{} }
-	if err := e.Run(ctx, "", nil); err != context.Canceled {
+	if err := e.Handle(ctx, fresh(e.DefaultDir()), "", nil); err != context.Canceled {
 		t.Fatalf("got %v", err)
 	}
 }

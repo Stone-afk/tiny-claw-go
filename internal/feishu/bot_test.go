@@ -10,9 +10,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -56,7 +59,7 @@ func newTestBot(t *testing.T, ctx context.Context, r tools.Registry, f modelFunc
 }
 
 func TestReadAndRoute(t *testing.T) {
-	err := WithSample(func(r tools.Registry) error {
+	err := WithSample(func(dir string, r tools.Registry) error {
 		synctest.Test(t, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			const a = "读 README.md"
@@ -87,12 +90,15 @@ func TestReadAndRoute(t *testing.T) {
 			}
 			var mu sync.Mutex
 			sent := map[string][]string{}
-			bot := newTestBot(t, ctx, r, model, func(_ context.Context, id, text string) error {
+			bot, err := NewBot(ctx, "test-token", "", time.Minute, engine.NewAgentEngine(modelFunc(model), r, dir, false), func(_ context.Context, id, text string) error {
 				mu.Lock()
 				defer mu.Unlock()
 				sent[id] = append(sent[id], text)
 				return nil
 			})
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer bot.Wait()
 			defer cancel()
 			w := post(bot, `{"type":"url_verification","token":"test-token","challenge":"abc"}`)
@@ -342,4 +348,88 @@ func TestChallengeJSONResponse(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestChatSessions(t *testing.T) {
+	dirs := map[string]string{"A": t.TempDir(), "B": t.TempDir()}
+	for id, dir := range dirs {
+		if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("rules-"+id), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	synctest.Test(t, func(t *testing.T) {
+		gate := make(chan struct{})
+		var mu sync.Mutex
+		sent := map[string][]string{}
+		model := modelFunc(func(ctx context.Context, h []schema.Message) (*schema.Message, error) {
+			q := h[len(h)-1].Content
+			if q == "A1" {
+				<-gate
+			}
+			id := q[:1]
+			if !strings.HasSuffix(h[0].Content, "rules-"+id) || (q[1:] == "1" && len(h) != 2) || (q[1:] == "2" && (len(h) != 4 || h[1].Content != id+"1" || h[2].Content != id+"1!")) {
+				t.Errorf("history %v", h)
+			}
+			return &schema.Message{Role: schema.RoleAssistant, Content: q + "!"}, nil
+		})
+		agent := engine.NewWorkspaceEngine(model, func(dir string) (tools.Registry, io.Closer, error) { return tools.NewRegistry(), nil, nil }, false)
+		bot, err := NewBotForWorkspaces(t.Context(), "test-token", "", time.Minute, agent, func(_ context.Context, id, text string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			sent[id] = append(sent[id], text)
+			return nil
+		}, dirs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, q := range []string{"A1", "A2", "B1", "B2", "X1"} {
+			if post(bot, event(q[:1], q)).Code != 200 {
+				t.Error("no acknowledgement")
+			}
+		}
+		synctest.Wait()
+		if len(sent["A"]) != 0 || !reflect.DeepEqual(sent["B"], []string{"B1!", "B2!"}) {
+			t.Error(sent)
+		}
+		close(gate)
+		bot.Wait()
+		if !reflect.DeepEqual(sent, map[string][]string{"A": {"A1!", "A2!"}, "B": {"B1!", "B2!"}}) {
+			t.Error(sent)
+		}
+	})
+}
+
+func TestTimeoutWhileQueued(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gate := make(chan struct{})
+		var seen []string
+		bot := newTestBot(t, t.Context(), tools.NewRegistry(), func(_ context.Context, h []schema.Message) (*schema.Message, error) {
+			q := h[len(h)-1].Content
+			seen = append(seen, q)
+			if q == "first" {
+				<-gate
+			}
+			for _, msg := range h {
+				if msg.Content == "expired" {
+					t.Error("expired request entered history")
+				}
+			}
+			return &schema.Message{Role: schema.RoleAssistant, Content: "ok"}, nil
+		}, func(context.Context, string, string) error { return nil })
+		post(bot, event("A", "first"))
+		synctest.Wait()
+		post(bot, event("A", "expired"))
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		post(bot, event("A", "last"))
+		synctest.Wait()
+		if len(seen) != 1 {
+			t.Error(seen)
+		}
+		close(gate)
+		bot.Wait()
+		if !reflect.DeepEqual(seen, []string{"first", "last"}) {
+			t.Error(seen)
+		}
+	})
 }
