@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 
+	session "github.com/stone/tiny-claw-go/internal/context"
 	"github.com/stone/tiny-claw-go/internal/engine"
 	"github.com/stone/tiny-claw-go/internal/provider"
 	"github.com/stone/tiny-claw-go/internal/schema"
@@ -245,8 +246,8 @@ func run(ctx context.Context, args []string) error {
 		if os.Getenv("CLAW_LOCAL_DEMO") == "1" {
 			return runLocal(ctx, demoFiles(), versionOnly, os.Stdout)
 		}
-		return withDemo(demoFiles(), func(_ string, r tools.Registry) error {
-			return runTerminal(ctx, engine.NewAgentEngine(&mockProvider{}, r, "", true), "一次读取 a.txt、b.txt、c.txt 并按序返回内容")
+		return withDemo(demoFiles(), func(dir string, r tools.Registry) error {
+			return runTerminal(ctx, engine.NewAgentEngine(&mockProvider{}, r, dir, true), "一次读取 a.txt、b.txt、c.txt 并按序返回内容")
 		})
 	}
 	_, err = os.Getwd()
@@ -495,7 +496,8 @@ func runLocal(ctx context.Context, fs demoFS, runner tools.BashRunner, dst io.Wr
 	for _, tool := range []tools.BaseTool{reader, writer, bash} {
 		d.Register(checkedTool{tool, d})
 	}
-	if err := engine.NewAgentEngine(d, d, "", false).Run(ctx, "写入、读回并查询 Go 版本", nil); err != nil {
+	var sessions session.SessionManager
+	if err := engine.NewAgentEngine(d, d, dir, false).Handle(ctx, sessions.GetOrCreate("local", dir), "写入、读回并查询 Go 版本", nil); err != nil {
 		// Cancellation can stop the loop before Generate reports the safe diagnostic.
 		if ctx.Err() != nil && d.failure != nil {
 			return errors.Join(d.failure, ctx.Err())

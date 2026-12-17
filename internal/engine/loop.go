@@ -2,11 +2,14 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"sync"
 
+	session "github.com/stone/tiny-claw-go/internal/context"
 	"github.com/stone/tiny-claw-go/internal/prompt"
 	"github.com/stone/tiny-claw-go/internal/provider"
 	"github.com/stone/tiny-claw-go/internal/schema"
@@ -18,24 +21,69 @@ const maxToolCalls = 8
 type AgentEngine struct {
 	provider       provider.LLMProvider
 	buildPrompt    func(string) schema.Message
-	registry       tools.Registry
-	WorkDir        string
+	openRegistry   RegistryFactory
+	defaultDir     string
 	EnableThinking bool
 }
 
-func NewAgentEngine(model provider.LLMProvider, registry tools.Registry, workDir string, enableThinking bool) *AgentEngine {
-	return &AgentEngine{buildPrompt: prompt.Build, provider: model, registry: registry, WorkDir: workDir, EnableThinking: enableThinking}
+// RegistryFactory returns tools for exactly dir and an optional per-run closer.
+type RegistryFactory func(dir string) (tools.Registry, io.Closer, error)
+
+func NewWorkspaceEngine(model provider.LLMProvider, open RegistryFactory, enableThinking bool) *AgentEngine {
+	return &AgentEngine{provider: model, buildPrompt: prompt.Build, openRegistry: open, EnableThinking: enableThinking}
 }
 
-func (e *AgentEngine) Run(ctx context.Context, userPrompt string, reporter Reporter) error {
+// NewAgentEngine borrows a registry already bound to one workspace.
+func NewAgentEngine(model provider.LLMProvider, registry tools.Registry, workDir string, enableThinking bool) *AgentEngine {
+	e := NewWorkspaceEngine(model, func(dir string) (tools.Registry, io.Closer, error) {
+		if dir != workDir {
+			return nil, nil, errors.New("registry workspace mismatch")
+		}
+		return registry, nil, nil
+	}, enableThinking)
+	e.defaultDir = workDir
+	return e
+}
+
+func (e *AgentEngine) DefaultDir() string { return e.defaultDir }
+
+// Enqueue reserves a turn synchronously. Run the returned task exactly once.
+func (e *AgentEngine) Enqueue(ctx context.Context, s *session.Session, input string, r Reporter) func() error {
+	return s.Enqueue(ctx, func() error {
+		s.Append(schema.Message{Role: schema.RoleUser, Content: input})
+		return e.Run(ctx, s, r)
+	})
+}
+
+func (e *AgentEngine) Handle(ctx context.Context, s *session.Session, input string, r Reporter) error {
+	return e.Enqueue(ctx, s, input, r)()
+}
+
+// Run requires the caller to own the turn and have appended the user input.
+func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Reporter) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	registry, closer, err := e.openRegistry(s.WorkDir)
+	if err != nil {
+		return err
+	}
+	if closer != nil {
+		defer func() {
+			if closeErr := closer.Close(); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+		}()
+	}
+	if registry == nil {
+		return errors.New("missing workspace registry")
+	}
 	logger := log.New(os.Stderr, "", log.LstdFlags)
-	logger.Printf("starting task work_dir=%q", e.WorkDir)
-	history := []schema.Message{
-		e.buildPrompt(e.WorkDir),
-		{Role: schema.RoleUser, Content: userPrompt},
+	logger.Print(`starting task work_dir="[redacted]"`)
+	history := append([]schema.Message{e.buildPrompt(s.WorkDir)}, s.GetWorkingMemory(6)...)
+	record := func(messages ...schema.Message) {
+		s.Append(messages...)
+		history = append(history, messages...)
 	}
 	calls := 0
 	for round := 1; ; round++ {
@@ -54,7 +102,7 @@ func (e *AgentEngine) Run(ctx context.Context, userPrompt string, reporter Repor
 			}
 			var definitions []schema.ToolDefinition
 			if stage == "Action" {
-				definitions = e.registry.GetAvailableTools()
+				definitions = registry.GetAvailableTools()
 				// Snapshot trusted display names before handing definitions to the provider.
 				if reporter != nil {
 					labels = make(map[string]string, len(definitions))
@@ -84,10 +132,12 @@ func (e *AgentEngine) Run(ctx context.Context, userPrompt string, reporter Repor
 				return fmt.Errorf("%s: expected assistant reply, got %q", stage, reply.Role)
 			}
 			if stage == "Thinking" && reply.Content != "" {
-				history = append(history, schema.Message{Role: schema.RoleAssistant, Content: reply.Content})
+				record(schema.Message{Role: schema.RoleAssistant, Content: reply.Content})
 			}
 		}
-		history = append(history, *reply)
+		if len(reply.ToolCalls) == 0 {
+			s.Append(*reply)
+		}
 		if reporter != nil && reply.Content != "" {
 			reporter.OnMessage(ctx, reply.Content)
 		}
@@ -98,21 +148,31 @@ func (e *AgentEngine) Run(ctx context.Context, userPrompt string, reporter Repor
 			logger.Printf("task complete")
 			return nil
 		}
-		observations, err := e.executeBatch(ctx, logger, reporter, labels, reply.ToolCalls, maxToolCalls-calls)
+		observations, err := executeBatch(ctx, registry, logger, reporter, labels, reply.ToolCalls, maxToolCalls-calls)
 		if err != nil {
 			return err
 		}
 		calls += len(observations)
-		history = append(history, observations...)
+		group := append([]schema.Message{*reply}, observations...)
+		record(group...)
 	}
 }
 
-func (e *AgentEngine) executeBatch(ctx context.Context, logger *log.Logger, reporter Reporter, labels map[string]string, batch []schema.ToolCall, remaining int) ([]schema.Message, error) {
+func executeBatch(ctx context.Context, registry tools.Registry, logger *log.Logger, reporter Reporter, labels map[string]string, batch []schema.ToolCall, remaining int) ([]schema.Message, error) {
+	// Duplicate IDs make the whole batch ambiguous. Reject before any tool
+	// starts, including a write that might otherwise run in the prefix.
+	seen := make(map[string]bool)
 	parallel := len(batch) > 1
 	for _, call := range batch {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if call.ID != "" && seen[call.ID] {
+			return nil, errors.New("duplicate tool call ID in batch")
+		}
+		seen[call.ID] = true
 		if call.Name != "read_file" {
 			parallel = false
-			break
 		}
 	}
 
@@ -130,7 +190,7 @@ func (e *AgentEngine) executeBatch(ctx context.Context, logger *log.Logger, repo
 		if ctx.Err() != nil {
 			return
 		}
-		result := e.registry.Execute(ctx, call)
+		result := registry.Execute(ctx, call)
 		if reporter != nil {
 			reporter.OnToolResult(ctx, label, preview(result.Output), result.IsError)
 		}
