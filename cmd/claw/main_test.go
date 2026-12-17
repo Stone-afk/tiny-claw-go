@@ -1132,17 +1132,23 @@ func TestCLIWorkspacePrompt(t *testing.T) {
 	put("AGENTS.md", "OUT")
 	put("config.local.yaml", "LLM_API_KEY: fake-key")
 	const base = "You are a helpful assistant. Use available tools when needed."
-	for _, present := range []bool{false, true} {
+	for _, lines := range []int{0, 200, 800} {
 		want := base
-		if present {
+		if lines > 0 {
 			put("workspace/AGENTS.md", "IN")
-			longBody := "A1 自动提交\r\n\r\n---\r\n" + strings.Repeat("    检查\r\n", 800) + "END-A"
+			longBody := "A1 自动提交\r\n\r\n---\r\n" + strings.Repeat("    检查\r\n", lines) + "END-A"
 
 			put("workspace/.claw/skills/a/nested/SKILL.md", "---\nname: alpha\ndescription: second\n---\nB1")
 			put("workspace/.claw/skills/a-b/SKILL.md", "---\nname: zebra\ndescription: first\n---\n"+longBody)
 			want += "\n\nProject rules:\nIN\n\nSkill: zebra\nDescription: first\n" + longBody + "\n\nSkill: alpha\nDescription: second\nB1"
 		}
+		size := len(want) + len(input)
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if size > 3000 {
+				t.Error("over-budget prompt reached provider")
+				http.Error(w, "unexpected request", http.StatusBadRequest)
+				return
+			}
 			var body struct {
 				Messages []struct{ Role, Content string }
 				Tools    []struct{ Function struct{ Name string } }
@@ -1165,7 +1171,12 @@ func TestCLIWorkspacePrompt(t *testing.T) {
 		cmd.Env = append(cliTestEnv(), "LLM_PROTOCOL=openai", "LLM_BASE_URL="+server.URL)
 		out, err := cmd.CombinedOutput()
 		server.Close()
-		if err != nil || !bytes.Contains(out, []byte("answer")) || bytes.Contains(out, []byte("tool_seq=")) {
+		if size > 3000 {
+			msg := fmt.Sprintf("Action request byte budget exceeded (estimated=%d, limit=3000)", size)
+			if err == nil || !bytes.Contains(out, []byte(msg)) {
+				t.Fatalf("%v: %s", err, out)
+			}
+		} else if err != nil || !bytes.Contains(out, []byte("answer")) || bytes.Contains(out, []byte("tool_seq=")) {
 			t.Fatalf("%v: %s", err, out)
 		}
 		for _, marker := range []string{"自动提交", "A1", "END-A", "B1"} {
@@ -1173,7 +1184,7 @@ func TestCLIWorkspacePrompt(t *testing.T) {
 				t.Errorf("skill body marker %q leaked to terminal or logs", marker)
 			}
 		}
-		if !present {
+		if lines == 0 {
 			if _, err := os.Stat(filepath.Join(dir, "workspace")); !os.IsNotExist(err) {
 				t.Fatal("missing workspace created")
 			}

@@ -19,18 +19,22 @@ import (
 const maxToolCalls = 8
 
 type AgentEngine struct {
-	provider       provider.LLMProvider
-	buildPrompt    func(string) schema.Message
-	openRegistry   RegistryFactory
-	defaultDir     string
-	EnableThinking bool
+	provider        provider.LLMProvider
+	buildPrompt     func(string) schema.Message
+	openRegistry    RegistryFactory
+	defaultDir      string
+	EnableThinking  bool
+	MaxRequestBytes int
 }
 
 // RegistryFactory returns tools for exactly dir and an optional per-run closer.
 type RegistryFactory func(dir string) (tools.Registry, io.Closer, error)
 
 func NewWorkspaceEngine(model provider.LLMProvider, open RegistryFactory, enableThinking bool) *AgentEngine {
-	return &AgentEngine{provider: model, buildPrompt: prompt.Build, openRegistry: open, EnableThinking: enableThinking}
+	return &AgentEngine{
+		provider: model, buildPrompt: prompt.Build, openRegistry: open,
+		EnableThinking: enableThinking, MaxRequestBytes: 3000,
+	}
 }
 
 // NewAgentEngine borrows a registry already bound to one workspace.
@@ -80,11 +84,8 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 	}
 	logger := log.New(os.Stderr, "", log.LstdFlags)
 	logger.Print(`starting task work_dir="[redacted]"`)
-	history := append([]schema.Message{e.buildPrompt(s.WorkDir)}, s.GetWorkingMemory(6)...)
-	record := func(messages ...schema.Message) {
-		s.Append(messages...)
-		history = append(history, messages...)
-	}
+	system := e.buildPrompt(s.WorkDir)
+	compactor := session.NewCompactor(e.MaxRequestBytes, 6)
 	calls := 0
 	for round := 1; ; round++ {
 		if err := ctx.Err(); err != nil {
@@ -117,7 +118,11 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 				}
 			}
 			logger.Printf("round=%d stage=%s", round, stage)
-			var err error
+			history := append([]schema.Message{system}, s.GetWorkingMemory(20)...)
+			history = compactor.Compact(history)
+			if size := session.EstimateBytes(history); size > compactor.MaxChars {
+				return fmt.Errorf("%s request byte budget exceeded (estimated=%d, limit=%d)", stage, size, compactor.MaxChars)
+			}
 			reply, err = e.provider.Generate(ctx, history, definitions)
 			if err != nil {
 				return fmt.Errorf("%s: %w", stage, err)
@@ -132,7 +137,7 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 				return fmt.Errorf("%s: expected assistant reply, got %q", stage, reply.Role)
 			}
 			if stage == "Thinking" && reply.Content != "" {
-				record(schema.Message{Role: schema.RoleAssistant, Content: reply.Content})
+				s.Append(schema.Message{Role: schema.RoleAssistant, Content: reply.Content})
 			}
 		}
 		if len(reply.ToolCalls) == 0 {
@@ -154,7 +159,7 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 		}
 		calls += len(observations)
 		group := append([]schema.Message{*reply}, observations...)
-		record(group...)
+		s.Append(group...)
 	}
 }
 
