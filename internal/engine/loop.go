@@ -79,7 +79,7 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 		return errors.New("missing workspace registry")
 	}
 	logger := log.New(os.Stderr, "", log.LstdFlags)
-	logger.Printf("starting task work_dir=%q", s.WorkDir)
+	logger.Print(`starting task work_dir="[redacted]"`)
 	history := append([]schema.Message{e.buildPrompt(s.WorkDir)}, s.GetWorkingMemory(6)...)
 	record := func(messages ...schema.Message) {
 		s.Append(messages...)
@@ -159,11 +159,20 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 }
 
 func executeBatch(ctx context.Context, registry tools.Registry, logger *log.Logger, reporter Reporter, labels map[string]string, batch []schema.ToolCall, remaining int) ([]schema.Message, error) {
+	// Duplicate IDs make the whole batch ambiguous. Reject before any tool
+	// starts, including a write that might otherwise run in the prefix.
+	seen := make(map[string]bool)
 	parallel := len(batch) > 1
 	for _, call := range batch {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if call.ID != "" && seen[call.ID] {
+			return nil, errors.New("duplicate tool call ID in batch")
+		}
+		seen[call.ID] = true
 		if call.Name != "read_file" {
 			parallel = false
-			break
 		}
 	}
 

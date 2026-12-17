@@ -1193,17 +1193,21 @@ func checkDemoIsolation(t *testing.T, bin, mode string) string {
 			t.Fatal(err)
 		}
 	}
+	const marker = "PRIVATE-WORKSPACE-STON76"
+	tmp := filepath.Join(dir, marker)
+	if err := os.Mkdir(tmp, 0700); err != nil {
+		t.Fatal(err)
+	}
 	cmd := exec.Command(bin)
 	cmd.Dir = dir
-	cmd.Env = append(cliTestEnv(), "CLAW_LOCAL_DEMO="+mode)
+	cmd.Env = append(cliTestEnv(), "CLAW_LOCAL_DEMO="+mode, "TMPDIR="+tmp)
 	var logs bytes.Buffer
 	cmd.Stderr = &logs
 	out, err := cmd.Output()
-	prefix := "tiny-claw-"
-	if mode == "feishu" {
-		prefix = "claw-feishu-"
+	if bytes.Contains(logs.Bytes(), []byte(marker)) || bytes.Contains(out, []byte(marker)) {
+		t.Fatalf("mode %q disclosed private workspace path", mode)
 	}
-	if err != nil || !strings.Contains(logs.String(), `work_dir="`) || !strings.Contains(logs.String(), "/"+prefix) || strings.Contains(logs.String()+string(out), "DECOY") {
+	if err != nil || !strings.Contains(logs.String(), `work_dir="[redacted]"`) || strings.Contains(logs.String()+string(out), "DECOY") {
 		t.Fatalf("%v: %s %s", err, out, logs.String())
 	}
 	return string(out)
@@ -1211,8 +1215,10 @@ func checkDemoIsolation(t *testing.T, bin, mode string) string {
 
 func TestTerminalDemoIsolation(t *testing.T) {
 	bin := buildTestCLI(t)
-	if out := checkDemoIsolation(t, bin, ""); !demoOutput.MatchString(out) {
-		t.Fatal(out)
-	}
-	checkDemoIsolation(t, bin, "1")
+	t.Run("default", func(t *testing.T) {
+		if out := checkDemoIsolation(t, bin, ""); !demoOutput.MatchString(out) {
+			t.Fatal(out)
+		}
+	})
+	t.Run("local", func(t *testing.T) { checkDemoIsolation(t, bin, "1") })
 }

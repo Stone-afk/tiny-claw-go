@@ -98,7 +98,10 @@ func TestToolResultReturnsToProvider(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`work_dir="/work"`, "round=1", "round=2", `tool_seq=1 is_error=true`, `tool_seq=2 is_error=false`, "task complete"} {
+	if bytes.Contains(logs, []byte("/work")) {
+		t.Fatal("workspace path in log")
+	}
+	for _, want := range []string{`work_dir="[redacted]"`, "round=1", "round=2", `tool_seq=1 is_error=true`, `tool_seq=2 is_error=false`, "task complete"} {
 		if !strings.Contains(string(logs), want) {
 			t.Fatalf("missing log %q in %s", want, logs)
 		}

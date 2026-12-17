@@ -204,3 +204,40 @@ func TestPreCanceledSkipsPrompt(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestDuplicateCallIDRecovery(t *testing.T) {
+	s := fresh("")
+	call := schema.ToolCall{ID: "same", Name: "read_file"}
+	model := providerFunc(func(h []schema.Message, _ []schema.ToolDefinition) (*schema.Message, error) {
+		last := h[len(h)-1]
+		reply := assistant("done")
+		switch last.Content {
+		case "first":
+			reply.ToolCalls = []schema.ToolCall{call, call}
+		case "retry":
+			if !reflect.DeepEqual(h[1:], []schema.Message{user("first"), user("retry")}) {
+				t.Errorf("ambiguous history: %+v", h)
+			}
+			reply.ToolCalls = []schema.ToolCall{call}
+		}
+		return &reply, nil
+	})
+	executed := make(chan struct{}, 3)
+	reg := registryStub{execute: func(context.Context, schema.ToolCall) schema.ToolResult {
+		executed <- struct{}{}
+		return schema.ToolResult{Output: "read"}
+	}}
+	e := NewAgentEngine(model, reg, "", false)
+	if err := e.Handle(t.Context(), s, "first", nil); err == nil || !strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("expected duplicate ID error, got %v", err)
+	}
+	if len(executed) != 0 || !reflect.DeepEqual(s.GetWorkingMemory(0), []schema.Message{user("first")}) {
+		t.Fatal("duplicate batch executed or entered history")
+	}
+	if err := e.Handle(t.Context(), s, "retry", nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(executed) != 1 || len(s.GetWorkingMemory(0)) != 5 {
+		t.Fatal("could not reuse ID in next batch")
+	}
+}
