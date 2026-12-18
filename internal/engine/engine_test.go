@@ -88,7 +88,7 @@ func TestToolResultReturnsToProvider(t *testing.T) {
 	previousStderr := os.Stderr
 	os.Stderr = stderrWriter
 	defer func() { os.Stderr = previousStderr; stderrReader.Close(); stderrWriter.Close() }()
-	e := NewAgentEngine(model, registry, "/work", false)
+	e := NewAgentEngine(model, registry, "/work", false, false)
 	var output bytes.Buffer
 	if err := e.Handle(context.Background(), fresh(e.DefaultDir()), "prompt", &messageRecorder{&output}); err != nil {
 		t.Fatal(err)
@@ -122,7 +122,7 @@ func TestDirectReplyAndFreshHistory(t *testing.T) {
 	}), registryStub{execute: func(context.Context, schema.ToolCall) schema.ToolResult {
 		t.Fatal("unexpected dispatch")
 		return schema.ToolResult{}
-	}}, "/work", false)
+	}}, "/work", false, false)
 	var output bytes.Buffer
 	for i := 0; i < 2; i++ {
 		if err := e.Handle(context.Background(), fresh(e.DefaultDir()), "", &messageRecorder{&output}); err != nil {
@@ -149,7 +149,7 @@ func TestInvalidProviderReplies(t *testing.T) {
 			e := NewAgentEngine(providerFunc(func([]schema.Message, []schema.ToolDefinition) (*schema.Message, error) { return tt.reply, tt.err }), registryStub{execute: func(context.Context, schema.ToolCall) schema.ToolResult {
 				t.Fatal("unexpected dispatch")
 				return schema.ToolResult{}
-			}}, "/work", false)
+			}}, "/work", false, false)
 			err := e.Handle(context.Background(), fresh(e.DefaultDir()), "prompt", nil)
 			if err == nil || tt.err != nil && !errors.Is(err, cause) {
 				t.Fatalf("error=%v", err)
@@ -172,7 +172,7 @@ func TestCancellationStopsDispatch(t *testing.T) {
 			executed++
 			cancel()
 			return schema.ToolResult{ToolCallID: c.ID}
-		}}, "/work", false)
+		}}, "/work", false, false)
 		err := e.Handle(ctx, fresh(e.DefaultDir()), "prompt", nil)
 		cancel()
 		want := 1
@@ -192,7 +192,7 @@ func TestToolCallLimitStopsExecution(t *testing.T) {
 	}), registryStub{execute: func(_ context.Context, c schema.ToolCall) schema.ToolResult {
 		executed++
 		return schema.ToolResult{ToolCallID: c.ID}
-	}}, "/work", false)
+	}}, "/work", false, false)
 	if err := e.Handle(context.Background(), fresh(e.DefaultDir()), "repeat", nil); err == nil || executed != 8 {
 		t.Fatalf("executed=%d err=%v", executed, err)
 	}
@@ -234,11 +234,20 @@ func TestOptionalPlanning(t *testing.T) {
 					return &plan, nil
 				}
 				actions++
+				record := action
+				if actions == 2 {
+					record = assistant("done")
+				}
+				if tt.enabled && tt.plan != "" {
+					want = want[:len(want)-1]
+					record.Content = tt.plan + "\n" + record.Content
+				}
+				want = append(want, record)
 				if !reflect.DeepEqual(defs, []schema.ToolDefinition{{Name: "echo", Description: strings.Repeat("round", actions)}}) {
 					t.Fatalf("Action %d tools=%#v", actions, defs)
 				}
 				if actions == 1 {
-					want = append(want, action, schema.Message{Role: schema.RoleUser, Content: "observed", ToolCallID: "A"})
+					want = append(want, schema.Message{Role: schema.RoleUser, Content: "observed", ToolCallID: "A"})
 					return &action, nil
 				}
 				return &schema.Message{Role: schema.RoleAssistant, Content: "done"}, nil
@@ -256,13 +265,13 @@ func TestOptionalPlanning(t *testing.T) {
 					return schema.ToolResult{ToolCallID: call.ID, Output: "observed"}
 				},
 			}
-			e := NewAgentEngine(model, registry, "/work", tt.enabled)
+			e := NewAgentEngine(model, registry, "/work", tt.enabled, false)
 			var output bytes.Buffer
 			s := fresh(e.DefaultDir())
 			if err := e.Handle(context.Background(), s, "input", &messageRecorder{&output}); err != nil {
 				t.Fatal(err)
 			}
-			if !reflect.DeepEqual(s.GetWorkingMemory(0), append(want[1:], assistant("done"))) {
+			if !reflect.DeepEqual(s.GetWorkingMemory(0), want[1:]) {
 				t.Fatal(s.GetWorkingMemory(0))
 			}
 			wantRequests := 2
@@ -290,7 +299,7 @@ func TestPlanningStageErrors(t *testing.T) {
 			}), registryStub{execute: func(context.Context, schema.ToolCall) schema.ToolResult {
 				executions++
 				return schema.ToolResult{}
-			}}, "/work", true)
+			}}, "/work", true, false)
 			err := e.Handle(context.Background(), fresh(e.DefaultDir()), "input", nil)
 			wantRequests := 1
 			if stage == "Action" {
@@ -354,7 +363,7 @@ func TestRealDispatchAndBudget(t *testing.T) {
 			}
 			return reply, nil
 		})
-		e := NewAgentEngine(model, r, dir, false)
+		e := NewAgentEngine(model, r, dir, false, false)
 		err := e.Handle(t.Context(), fresh(e.DefaultDir()), "test", nil)
 		if rounds != 2 || len(r.results) != 8 || (err != nil) != ninth || ninth && !strings.Contains(err.Error(), "limit") {
 			t.Fatal(rounds, len(r.results), err)
@@ -410,9 +419,9 @@ func TestWorkspaceSnapshotPerRun(t *testing.T) {
 				definitions: func() []schema.ToolDefinition { return []schema.ToolDefinition{{Name: "demo"}} },
 				execute:     func(context.Context, schema.ToolCall) schema.ToolResult { return schema.ToolResult{Output: "result"} },
 			}
-			e := NewAgentEngine(model, reg, dir, thinking)
+			e := NewAgentEngine(model, reg, dir, thinking, false)
 			build := e.buildPrompt
-			e.buildPrompt = func(dir string) schema.Message { loads++; return build(dir) }
+			e.buildPrompt = func(dir string, mode bool) schema.Message { loads++; return build(dir, mode) }
 			roundSize := 1
 			if thinking {
 				roundSize = 2
@@ -446,5 +455,32 @@ func TestWorkspaceSnapshotPerRun(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPlanModeThinkingSummary(t *testing.T) {
+	dir := t.TempDir()
+	s := fresh(dir)
+	thought := strings.Repeat("核对", 100)
+	action := assistant(" result ")
+	model := providerFunc(func(h []schema.Message, _ []schema.ToolDefinition) (*schema.Message, error) {
+		if !strings.Contains(h[0].Content, "PLAN.md") {
+			t.Fatal("missing plan mode")
+		}
+		if len(h) == 2 {
+			return &schema.Message{Role: schema.RoleAssistant, Content: thought}, nil
+		}
+		if len(h) != 3 || h[2].Content != thought || len(s.GetWorkingMemory(0)) != 1 {
+			t.Fatal(h)
+		}
+		return &action, nil
+	})
+	reporter := &traceReporter{}
+	if err := NewAgentEngine(model, tools.NewRegistry(), dir, true, true).Handle(t.Context(), s, "test", reporter); err != nil {
+		t.Fatal(err)
+	}
+	got := s.GetWorkingMemory(0)
+	if len(got) != 2 || got[1].Content != preview(thought)+"\n result " || action.Content != " result " || !reflect.DeepEqual(reporter.events, []string{"thinking", " result "}) {
+		t.Fatal(got, reporter.events)
 	}
 }

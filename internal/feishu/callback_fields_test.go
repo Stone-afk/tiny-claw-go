@@ -42,7 +42,7 @@ func TestCallbackFieldIntegrity(t *testing.T) {
 					gotText = h[1].Content
 					return &schema.Message{Role: schema.RoleAssistant, Content: "ok"}, nil
 				})
-				bot, err := NewBot(t.Context(), "test-token", mode.key, time.Minute, engine.NewAgentEngine(f, tools.NewRegistry(), "sample", false),
+				bot, err := NewBot(t.Context(), "test-token", mode.key, time.Minute, engine.NewAgentEngine(f, tools.NewRegistry(), "sample", false, false),
 					func(_ context.Context, id, _ string) error { sends++; gotID = id; return nil })
 				if err != nil {
 					t.Fatal(err)

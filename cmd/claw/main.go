@@ -27,7 +27,6 @@ var samples = [...]string{"a.txt", "b.txt", "c.txt"}
 type mockProvider struct {
 	actions int
 	calls   []schema.ToolCall
-	start   int
 }
 
 func (m *mockProvider) Generate(_ context.Context, history []schema.Message, defs []schema.ToolDefinition) (*schema.Message, error) {
@@ -41,7 +40,7 @@ func (m *mockProvider) Generate(_ context.Context, history []schema.Message, def
 	}
 	m.actions++
 	if m.actions == 1 {
-		m.start = len(history)
+
 		if defs[0].Name == "read_file" {
 			for i, path := range samples {
 				args, err := json.Marshal(map[string]string{"path": path})
@@ -70,10 +69,14 @@ func (m *mockProvider) Generate(_ context.Context, history []schema.Message, def
 		return reply, nil
 	}
 	// Ignore observations from before this action, even if the ID is reused.
-	if m.start >= len(history) {
+	start := len(history) - 1
+	for start >= 0 && len(history[start].ToolCalls) == 0 {
+		start--
+	}
+	if start < 0 {
 		return nil, errors.New("missing tool action")
 	}
-	action := history[m.start]
+	action := history[start]
 	if action.Role != schema.RoleAssistant || len(action.ToolCalls) != len(m.calls) {
 		return nil, errors.New("missing tool action")
 	}
@@ -82,7 +85,7 @@ func (m *mockProvider) Generate(_ context.Context, history []schema.Message, def
 		if action.ToolCalls[i].ID != call.ID || action.ToolCalls[i].Name != call.Name {
 			return nil, errors.New("unexpected tool action")
 		}
-		pos := m.start + 1 + i
+		pos := start + 1 + i
 		if pos >= len(history) || history[pos].Role != schema.RoleUser || history[pos].ToolCallID != call.ID {
 			return nil, errors.New("missing tool observation")
 		}
@@ -231,7 +234,7 @@ func withDemo(fs demoFS, run func(string, tools.Registry) error) (err error) {
 	return run(dir, registry)
 }
 
-func run(ctx context.Context, args []string) error {
+func run(ctx context.Context, args []string) (err error) {
 	config, err := loadLLMConfig()
 	if err != nil {
 		return err
@@ -247,7 +250,7 @@ func run(ctx context.Context, args []string) error {
 			return runLocal(ctx, demoFiles(), versionOnly, os.Stdout)
 		}
 		return withDemo(demoFiles(), func(dir string, r tools.Registry) error {
-			return runTerminal(ctx, engine.NewAgentEngine(&mockProvider{}, r, dir, true), "一次读取 a.txt、b.txt、c.txt 并按序返回内容")
+			return runTerminal(ctx, engine.NewAgentEngine(&mockProvider{}, r, dir, true, false), "一次读取 a.txt、b.txt、c.txt 并按序返回内容")
 		})
 	}
 	_, err = os.Getwd()
@@ -272,7 +275,35 @@ func run(ctx context.Context, args []string) error {
 			input = "北京今天天气怎么样，适合跑步吗？"
 		}
 	}
-	return runTerminal(ctx, engine.NewAgentEngine(model, registry, "./workspace", config.protocol == ""), input)
+	const dir = "./workspace"
+	planMode := config.protocol != "" && os.Getenv("CLAW_PLAN_MODE") == "1"
+	if planMode {
+		if mkdirErr := os.Mkdir(dir, 0700); mkdirErr != nil && !os.IsExist(mkdirErr) {
+			return errors.New("cannot create workspace")
+		}
+		if info, statErr := os.Lstat(dir); statErr != nil || !info.IsDir() {
+			return errors.New("invalid workspace")
+		}
+		reader, openErr := tools.NewReadFileTool(dir)
+		if openErr != nil {
+			return openErr
+		}
+		defer func() { err = errors.Join(err, reader.Close()) }()
+		writer, openErr := tools.NewWriteFileTool(dir)
+		if openErr != nil {
+			return openErr
+		}
+		defer func() { err = errors.Join(err, writer.Close()) }()
+		editor, openErr := tools.NewEditFileTool(dir)
+		if openErr != nil {
+			return openErr
+		}
+		defer func() { err = errors.Join(err, editor.Close()) }()
+		registry.Register(reader)
+		registry.Register(writer)
+		registry.Register(editor)
+	}
+	return runTerminal(ctx, engine.NewAgentEngine(model, registry, dir, config.protocol == "", planMode), input)
 }
 
 func main() {
@@ -497,7 +528,7 @@ func runLocal(ctx context.Context, fs demoFS, runner tools.BashRunner, dst io.Wr
 		d.Register(checkedTool{tool, d})
 	}
 	var sessions session.SessionManager
-	if err := engine.NewAgentEngine(d, d, dir, false).Handle(ctx, sessions.GetOrCreate("local", dir), "写入、读回并查询 Go 版本", nil); err != nil {
+	if err := engine.NewAgentEngine(d, d, dir, false, false).Handle(ctx, sessions.GetOrCreate("local", dir), "写入、读回并查询 Go 版本", nil); err != nil {
 		// Cancellation can stop the loop before Generate reports the safe diagnostic.
 		if ctx.Err() != nil && d.failure != nil {
 			return errors.Join(d.failure, ctx.Err())

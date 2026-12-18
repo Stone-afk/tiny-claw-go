@@ -15,6 +15,10 @@ import (
 )
 
 func TestOpenAIRoundTrip(t *testing.T) {
+	testOpenAIRoundTrip(t, false)
+}
+
+func testOpenAIRoundTrip(t *testing.T, toolOnly bool) {
 	for _, key := range []string{"OPENAI_API_KEY", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID", "ANTHROPIC_API_KEY"} {
 		t.Setenv(key, "ambient-fake")
 	}
@@ -49,11 +53,15 @@ func TestOpenAIRoundTrip(t *testing.T) {
 			if _, ok := body["tools"]; ok {
 				t.Error("empty tools must be omitted")
 			}
+			text := "checking"
+			if toolOnly {
+				text = ""
+			}
 			wireCalls := []any{}
 			for _, call := range calls {
 				wireCalls = append(wireCalls, map[string]any{"id": call.ID, "type": "function", "function": map[string]any{"name": call.Name, "arguments": string(call.Arguments)}})
 			}
-			messages = append(messages, map[string]any{"role": "assistant", "content": "checking", "tool_calls": wireCalls}, map[string]any{"role": "tool", "content": "sun", "tool_call_id": "A"}, map[string]any{"role": "tool", "content": "rain", "tool_call_id": "B"})
+			messages = append(messages, map[string]any{"role": "assistant", "content": text, "tool_calls": wireCalls}, map[string]any{"role": "tool", "content": "sun", "tool_call_id": "A"}, map[string]any{"role": "tool", "content": "rain", "tool_call_id": "B"})
 		}
 		if !reflect.DeepEqual(body["messages"], messages) {
 			t.Errorf("messages=%#v want=%#v", body["messages"], messages)
@@ -75,6 +83,9 @@ func TestOpenAIRoundTrip(t *testing.T) {
 	}
 	if reply == nil || reply.Role != schema.RoleAssistant || reply.Content != "checking" || !reflect.DeepEqual(reply.ToolCalls, calls) {
 		t.Fatalf("reply=%#v", reply)
+	}
+	if toolOnly {
+		reply.Content = ""
 	}
 	history = append(history, *reply, schema.Message{Role: schema.RoleUser, Content: "sun", ToolCallID: "A"}, schema.Message{Role: schema.RoleUser, Content: "rain", ToolCallID: "B"})
 	final, err := p.Generate(context.Background(), history, nil)
@@ -159,4 +170,9 @@ func TestOpenAIRejectsRedirect(t *testing.T) {
 	if err.Error() != "OpenAI: request failed" {
 		t.Error("redirect error must be a redacted request failure")
 	}
+}
+
+func TestAssistantToolOnly(t *testing.T) {
+	t.Run("OpenAI", func(t *testing.T) { testOpenAIRoundTrip(t, true) })
+	t.Run("Anthropic", func(t *testing.T) { testAnthropicRoundTrip(t, true) })
 }

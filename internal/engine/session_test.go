@@ -46,7 +46,7 @@ func TestSessionIsolation(t *testing.T) {
 		reg := tools.NewRegistry()
 		reg.Register(r)
 		return reg, r, nil
-	}, false)
+	}, false, false)
 	dirs := map[string]string{"A": t.TempDir(), "B": t.TempDir()}
 	markers := map[string]string{"A": "海盐", "B": "梅子"}
 	histories := map[string][]schema.Message{}
@@ -103,7 +103,7 @@ func TestRunWindow(t *testing.T) {
 		}
 		return &reply, nil
 	})
-	e := NewAgentEngine(model, tools.NewRegistry(), "", false)
+	e := NewAgentEngine(model, tools.NewRegistry(), "", false, false)
 	if err := e.Handle(t.Context(), &s, "q", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func TestWorkspaceMismatch(t *testing.T) {
 	e := NewAgentEngine(providerFunc(func([]schema.Message, []schema.ToolDefinition) (*schema.Message, error) {
 		t.Fatal("model received mismatched workspace")
 		return nil, nil
-	}), tools.NewRegistry(), t.TempDir(), false)
+	}), tools.NewRegistry(), t.TempDir(), false, false)
 	if err := e.Handle(t.Context(), fresh(t.TempDir()), "read", nil); err == nil {
 		t.Fatal("accepted mismatched registry")
 	}

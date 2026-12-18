@@ -7,10 +7,10 @@ import (
 	"io"
 	"log"
 	"os"
+	"strings"
 	"sync"
 
 	session "github.com/stone/tiny-claw-go/internal/context"
-	"github.com/stone/tiny-claw-go/internal/prompt"
 	"github.com/stone/tiny-claw-go/internal/provider"
 	"github.com/stone/tiny-claw-go/internal/schema"
 	"github.com/stone/tiny-claw-go/internal/tools"
@@ -20,31 +20,32 @@ const maxToolCalls = 8
 
 type AgentEngine struct {
 	provider        provider.LLMProvider
-	buildPrompt     func(string) schema.Message
+	buildPrompt     func(string, bool) schema.Message
 	openRegistry    RegistryFactory
 	defaultDir      string
 	EnableThinking  bool
+	PlanMode        bool
 	MaxRequestBytes int
 }
 
 // RegistryFactory returns tools for exactly dir and an optional per-run closer.
 type RegistryFactory func(dir string) (tools.Registry, io.Closer, error)
 
-func NewWorkspaceEngine(model provider.LLMProvider, open RegistryFactory, enableThinking bool) *AgentEngine {
+func NewWorkspaceEngine(model provider.LLMProvider, open RegistryFactory, enableThinking, planMode bool) *AgentEngine {
 	return &AgentEngine{
-		provider: model, buildPrompt: prompt.Build, openRegistry: open,
-		EnableThinking: enableThinking, MaxRequestBytes: 3000,
+		provider: model, buildPrompt: session.BuildPrompt, openRegistry: open,
+		EnableThinking: enableThinking, PlanMode: planMode, MaxRequestBytes: 3000,
 	}
 }
 
 // NewAgentEngine borrows a registry already bound to one workspace.
-func NewAgentEngine(model provider.LLMProvider, registry tools.Registry, workDir string, enableThinking bool) *AgentEngine {
+func NewAgentEngine(model provider.LLMProvider, registry tools.Registry, workDir string, enableThinking, planMode bool) *AgentEngine {
 	e := NewWorkspaceEngine(model, func(dir string) (tools.Registry, io.Closer, error) {
 		if dir != workDir {
 			return nil, nil, errors.New("registry workspace mismatch")
 		}
 		return registry, nil, nil
-	}, enableThinking)
+	}, enableThinking, planMode)
 	e.defaultDir = workDir
 	return e
 }
@@ -84,7 +85,7 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 	}
 	logger := log.New(os.Stderr, "", log.LstdFlags)
 	logger.Print(`starting task work_dir="[redacted]"`)
-	system := e.buildPrompt(s.WorkDir)
+	system := e.buildPrompt(s.WorkDir, e.PlanMode)
 	compactor := session.NewCompactor(e.MaxRequestBytes, 6)
 	calls := 0
 	for round := 1; ; round++ {
@@ -95,6 +96,7 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 		if e.EnableThinking {
 			stages = []string{"Thinking", "Action"}
 		}
+		var thought string
 		var reply *schema.Message
 		var labels map[string]string
 		for _, stage := range stages {
@@ -118,7 +120,14 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 				}
 			}
 			logger.Printf("round=%d stage=%s", round, stage)
-			history := append([]schema.Message{system}, s.GetWorkingMemory(20)...)
+			limit := 20
+			if thought != "" {
+				limit--
+			}
+			history := append([]schema.Message{system}, s.GetWorkingMemory(limit)...)
+			if thought != "" {
+				history = append(history, schema.Message{Role: schema.RoleAssistant, Content: thought})
+			}
 			history = compactor.Compact(history)
 			if size := session.EstimateBytes(history); size > compactor.MaxChars {
 				return fmt.Errorf("%s request byte budget exceeded (estimated=%d, limit=%d)", stage, size, compactor.MaxChars)
@@ -136,12 +145,19 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 			if reply.Role != schema.RoleAssistant {
 				return fmt.Errorf("%s: expected assistant reply, got %q", stage, reply.Role)
 			}
-			if stage == "Thinking" && reply.Content != "" {
-				s.Append(schema.Message{Role: schema.RoleAssistant, Content: reply.Content})
+			if stage == "Thinking" {
+				thought = reply.Content
+			}
+		}
+		record := *reply
+		if summary := strings.TrimSpace(thought); summary != "" {
+			record.Content = preview(summary)
+			if reply.Content != "" {
+				record.Content += "\n" + reply.Content
 			}
 		}
 		if len(reply.ToolCalls) == 0 {
-			s.Append(*reply)
+			s.Append(record)
 		}
 		if reporter != nil && reply.Content != "" {
 			reporter.OnMessage(ctx, reply.Content)
@@ -158,7 +174,7 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 			return err
 		}
 		calls += len(observations)
-		group := append([]schema.Message{*reply}, observations...)
+		group := append([]schema.Message{record}, observations...)
 		s.Append(group...)
 	}
 }

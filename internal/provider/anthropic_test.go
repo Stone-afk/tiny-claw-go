@@ -15,6 +15,10 @@ import (
 )
 
 func TestAnthropicRoundTrip(t *testing.T) {
+	testAnthropicRoundTrip(t, false)
+}
+
+func testAnthropicRoundTrip(t *testing.T, toolOnly bool) {
 	for _, key := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY"} {
 		t.Setenv(key, "ambient-fake")
 	}
@@ -53,6 +57,9 @@ func TestAnthropicRoundTrip(t *testing.T) {
 				t.Error("empty tools must be omitted")
 			}
 			blocks := []any{map[string]any{"type": "text", "text": "checking both"}}
+			if toolOnly {
+				blocks = nil
+			}
 			for _, call := range calls {
 				blocks = append(blocks, map[string]any{"type": "tool_use", "id": call.ID, "name": call.Name, "input": call.Arguments})
 			}
@@ -80,6 +87,9 @@ func TestAnthropicRoundTrip(t *testing.T) {
 	}
 	if reply == nil || reply.Role != schema.RoleAssistant || reply.Content != "checking both" || !reflect.DeepEqual(reply.ToolCalls, calls) {
 		t.Fatalf("reply=%#v", reply)
+	}
+	if toolOnly {
+		reply.Content = ""
 	}
 	history = append(history, *reply, schema.Message{Role: schema.RoleUser, Content: "first", ToolCallID: "A"}, schema.Message{Role: schema.RoleUser, Content: "second", ToolCallID: "B"})
 	final, err := p.Generate(context.Background(), history, nil)

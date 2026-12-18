@@ -51,7 +51,7 @@ func post(b *Bot, body string) *httptest.ResponseRecorder {
 
 func newTestBot(t *testing.T, ctx context.Context, r tools.Registry, f modelFunc, send Sender) *Bot {
 	t.Helper()
-	b, err := NewBot(ctx, "test-token", "", time.Minute, engine.NewAgentEngine(f, r, "sample", false), send)
+	b, err := NewBot(ctx, "test-token", "", time.Minute, engine.NewAgentEngine(f, r, "sample", false, false), send)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestReadAndRoute(t *testing.T) {
 			}
 			var mu sync.Mutex
 			sent := map[string][]string{}
-			bot, err := NewBot(ctx, "test-token", "", time.Minute, engine.NewAgentEngine(modelFunc(model), r, dir, false), func(_ context.Context, id, text string) error {
+			bot, err := NewBot(ctx, "test-token", "", time.Minute, engine.NewAgentEngine(modelFunc(model), r, dir, false, false), func(_ context.Context, id, text string) error {
 				mu.Lock()
 				defer mu.Unlock()
 				sent[id] = append(sent[id], text)
@@ -247,7 +247,7 @@ func TestEncryptedCallback(t *testing.T) {
 		runs.Add(1)
 		return &schema.Message{Role: schema.RoleAssistant, Content: "done"}, nil
 	})
-	bot, err := NewBot(t.Context(), "test-token", key, time.Minute, engine.NewAgentEngine(model, tools.NewRegistry(), "sample", false), func(context.Context, string, string) error { sends.Add(1); return nil })
+	bot, err := NewBot(t.Context(), "test-token", key, time.Minute, engine.NewAgentEngine(model, tools.NewRegistry(), "sample", false, false), func(context.Context, string, string) error { sends.Add(1); return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ func TestCallbackEncoding(t *testing.T) {
 				runs.Add(1)
 				return &schema.Message{Role: schema.RoleAssistant, Content: h[1].Content}, nil
 			})
-			bot, err := NewBot(t.Context(), "test-token", tc.key, time.Minute, engine.NewAgentEngine(model, tools.NewRegistry(), "sample", false), func(_ context.Context, id, text string) error {
+			bot, err := NewBot(t.Context(), "test-token", tc.key, time.Minute, engine.NewAgentEngine(model, tools.NewRegistry(), "sample", false, false), func(_ context.Context, id, text string) error {
 				sends.Add(1)
 				if id != "A�" || text != "B�" {
 					t.Error("changed chat ID or message")
@@ -317,7 +317,7 @@ func TestChallengeJSONResponse(t *testing.T) {
 				return nil, errors.New("unexpected task")
 			})
 			bot, err := NewBot(t.Context(), "test-token", mode.key, time.Minute,
-				engine.NewAgentEngine(model, tools.NewRegistry(), "sample", false),
+				engine.NewAgentEngine(model, tools.NewRegistry(), "sample", false, false),
 				func(context.Context, string, string) error { t.Error("unexpected delivery"); return nil })
 			if err != nil {
 				t.Fatal(err)
@@ -372,7 +372,7 @@ func TestChatSessions(t *testing.T) {
 			}
 			return &schema.Message{Role: schema.RoleAssistant, Content: q + "!"}, nil
 		})
-		agent := engine.NewWorkspaceEngine(model, func(dir string) (tools.Registry, io.Closer, error) { return tools.NewRegistry(), nil, nil }, false)
+		agent := engine.NewWorkspaceEngine(model, func(dir string) (tools.Registry, io.Closer, error) { return tools.NewRegistry(), nil, nil }, false, false)
 		bot, err := NewBotForWorkspaces(t.Context(), "test-token", "", time.Minute, agent, func(_ context.Context, id, text string) error {
 			mu.Lock()
 			defer mu.Unlock()

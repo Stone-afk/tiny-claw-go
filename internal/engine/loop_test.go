@@ -72,7 +72,7 @@ func TestActionBatch(t *testing.T) {
 				})
 				done := make(chan error, 1)
 				s := fresh("")
-				go func() { done <- NewAgentEngine(model, registry, "", false).Handle(ctx, s, "prompt", nil) }()
+				go func() { done <- NewAgentEngine(model, registry, "", false, false).Handle(ctx, s, "prompt", nil) }()
 				synctest.Wait()
 				if tc.parallel {
 					seen := map[string]bool{}
@@ -158,7 +158,7 @@ func TestBatchExit(t *testing.T) {
 				}}
 				done := make(chan error, 1)
 				s := fresh("")
-				go func() { done <- NewAgentEngine(model, registry, "", false).Handle(ctx, s, "prompt", nil) }()
+				go func() { done <- NewAgentEngine(model, registry, "", false, false).Handle(ctx, s, "prompt", nil) }()
 				synctest.Wait()
 				if len(started) != tc.count {
 					t.Fatalf("started %d, want %d", len(started), tc.count)
@@ -198,8 +198,8 @@ func TestPreCanceledSkipsPrompt(t *testing.T) {
 			t.Error("unexpected tool execution")
 			return schema.ToolResult{}
 		},
-	}, t.TempDir(), true)
-	e.buildPrompt = func(string) schema.Message { t.Fatal("unexpected prompt load"); return schema.Message{} }
+	}, t.TempDir(), true, false)
+	e.buildPrompt = func(string, bool) schema.Message { t.Fatal("unexpected prompt load"); return schema.Message{} }
 	if err := e.Handle(ctx, fresh(e.DefaultDir()), "", nil); err != context.Canceled {
 		t.Fatalf("got %v", err)
 	}
@@ -227,7 +227,7 @@ func TestDuplicateCallIDRecovery(t *testing.T) {
 		executed <- struct{}{}
 		return schema.ToolResult{Output: "read"}
 	}}
-	e := NewAgentEngine(model, reg, "", false)
+	e := NewAgentEngine(model, reg, "", false, false)
 	if err := e.Handle(t.Context(), s, "first", nil); err == nil || !strings.Contains(err.Error(), "duplicate") {
 		t.Fatalf("expected duplicate ID error, got %v", err)
 	}
