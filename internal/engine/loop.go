@@ -18,6 +18,8 @@ import (
 
 const maxToolCalls = 8
 
+var ErrTurnLimit = errors.New("action turn limit reached")
+
 type AgentEngine struct {
 	provider        provider.LLMProvider
 	buildPrompt     func(string, bool) schema.Message
@@ -26,6 +28,7 @@ type AgentEngine struct {
 	EnableThinking  bool
 	PlanMode        bool
 	MaxRequestBytes int
+	MaxTurns        int // Nonpositive values allow one final answer after maxToolCalls single calls.
 }
 
 // RegistryFactory returns tools for exactly dir and an optional per-run closer.
@@ -88,9 +91,17 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 	system := e.buildPrompt(s.WorkDir, e.PlanMode)
 	compactor := session.NewCompactor(e.MaxRequestBytes, 6)
 	calls := 0
+	var reminders ReminderInjector
+	maxTurns := e.MaxTurns
+	if maxTurns <= 0 {
+		maxTurns = maxToolCalls + 1
+	}
 	for round := 1; ; round++ {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if round > maxTurns {
+			return fmt.Errorf("%w (%d)", ErrTurnLimit, maxTurns)
 		}
 		stages := []string{"Action"}
 		if e.EnableThinking {
@@ -169,17 +180,31 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 			logger.Printf("task complete")
 			return nil
 		}
-		observations, err := executeBatch(ctx, registry, logger, reporter, labels, reply.ToolCalls, maxToolCalls-calls)
+		results, err := executeBatch(ctx, registry, logger, reporter, labels, reply.ToolCalls, maxToolCalls-calls)
 		if err != nil {
 			return err
 		}
-		calls += len(observations)
-		group := append([]schema.Message{record}, observations...)
+		calls += len(results)
+		group := make([]schema.Message, len(results)+1)
+		group[0] = record
+		for i, result := range results {
+			call := record.ToolCalls[i]
+			output := result.Output
+			if result.IsError {
+				output = (session.RecoveryManager{}).AnalyzeAndInject(call.Name, output)
+			}
+			group[i+1] = schema.Message{Role: schema.RoleUser, Content: output, ToolCallID: call.ID}
+		}
 		s.Append(group...)
+		for i, result := range results {
+			if reminder := reminders.CheckAndInject(record.ToolCalls[i], result); reminder != nil {
+				s.Append(*reminder)
+			}
+		}
 	}
 }
 
-func executeBatch(ctx context.Context, registry tools.Registry, logger *log.Logger, reporter Reporter, labels map[string]string, batch []schema.ToolCall, remaining int) ([]schema.Message, error) {
+func executeBatch(ctx context.Context, registry tools.Registry, logger *log.Logger, reporter Reporter, labels map[string]string, batch []schema.ToolCall, remaining int) ([]schema.ToolResult, error) {
 	// Duplicate IDs make the whole batch ambiguous. Reject before any tool
 	// starts, including a write that might otherwise run in the prefix.
 	seen := make(map[string]bool)
@@ -199,7 +224,7 @@ func executeBatch(ctx context.Context, registry tools.Registry, logger *log.Logg
 
 	// Preserve prefix execution on budget or validation errors. Join any reads
 	// already started before returning control to the workspace owner.
-	observations := make([]schema.Message, min(len(batch), remaining))
+	results := make([]schema.ToolResult, min(len(batch), remaining))
 	execute := func(i int, call schema.ToolCall) {
 		label := labels[call.Name]
 		if label == "" {
@@ -212,15 +237,11 @@ func executeBatch(ctx context.Context, registry tools.Registry, logger *log.Logg
 			return
 		}
 		result := registry.Execute(ctx, call)
-		finalOutput := result.Output
-		if result.IsError {
-			finalOutput = (session.RecoveryManager{}).AnalyzeAndInject(call.Name, result.Output)
-		}
 		if reporter != nil {
 			reporter.OnToolResult(ctx, label, preview(result.Output), result.IsError)
 		}
 		logger.Printf("tool_seq=%d is_error=%t", maxToolCalls-remaining+i+1, result.IsError)
-		observations[i] = schema.Message{Role: schema.RoleUser, Content: finalOutput, ToolCallID: call.ID}
+		results[i] = result
 	}
 	var wg sync.WaitGroup
 	var err error
@@ -252,5 +273,5 @@ func executeBatch(ctx context.Context, registry tools.Registry, logger *log.Logg
 	if err != nil {
 		return nil, err
 	}
-	return observations, ctx.Err()
+	return results, ctx.Err()
 }
