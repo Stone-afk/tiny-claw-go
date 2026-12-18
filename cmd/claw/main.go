@@ -284,26 +284,47 @@ func run(ctx context.Context, args []string) (err error) {
 		if info, statErr := os.Lstat(dir); statErr != nil || !info.IsDir() {
 			return errors.New("invalid workspace")
 		}
-		reader, openErr := tools.NewReadFileTool(dir)
-		if openErr != nil {
-			return openErr
-		}
-		defer func() { err = errors.Join(err, reader.Close()) }()
-		writer, openErr := tools.NewWriteFileTool(dir)
-		if openErr != nil {
-			return openErr
-		}
-		defer func() { err = errors.Join(err, writer.Close()) }()
-		editor, openErr := tools.NewEditFileTool(dir)
-		if openErr != nil {
-			return openErr
-		}
-		defer func() { err = errors.Join(err, editor.Close()) }()
-		registry.Register(reader)
-		registry.Register(writer)
-		registry.Register(editor)
+		return withPlanEngine(dir, model, registry, func(agent *engine.AgentEngine) error {
+			return runTerminal(ctx, agent, input)
+		})
+
 	}
 	return runTerminal(ctx, engine.NewAgentEngine(model, registry, dir, config.protocol == "", planMode), input)
+}
+
+// withPlanEngine owns both registries' file handles for this terminal run.
+func withPlanEngine(dir string, model provider.LLMProvider, registry tools.Registry, runAgent func(*engine.AgentEngine) error) (err error) {
+	reader, openErr := tools.NewReadFileTool(dir)
+	if openErr != nil {
+		return openErr
+	}
+	defer func() { err = errors.Join(err, reader.Close()) }()
+	writer, openErr := tools.NewWriteFileTool(dir)
+	if openErr != nil {
+		return openErr
+	}
+	defer func() { err = errors.Join(err, writer.Close()) }()
+	editor, openErr := tools.NewEditFileTool(dir)
+	if openErr != nil {
+		return openErr
+	}
+	defer func() { err = errors.Join(err, editor.Close()) }()
+	registry.Register(reader)
+	registry.Register(writer)
+	registry.Register(editor)
+	childReader, err := tools.NewReadFileTool(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, childReader.Close()) }()
+	child := tools.NewRegistry()
+	child.Register(childReader)
+	child.Use(func(_ context.Context, call schema.ToolCall) (bool, string) {
+		return call.Name == "read_file", "read-only subagent"
+	})
+	agent := engine.NewAgentEngine(model, registry, dir, false, true)
+	registry.Register(tools.NewSubagentTool(agent, child, &terminalReporter{}))
+	return runAgent(agent)
 }
 
 func main() {
