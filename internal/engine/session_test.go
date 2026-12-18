@@ -88,7 +88,10 @@ func TestSessionIsolation(t *testing.T) {
 
 func TestRunWindow(t *testing.T) {
 	var s session.Session
-	for _, r := range "abcdefghijk" {
+	s.Append(user("first"), user("second"),
+		schema.Message{Role: schema.RoleAssistant, ToolCalls: []schema.ToolCall{{ID: "old", Name: "read"}}},
+		schema.Message{Role: schema.RoleUser, ToolCallID: "old", Content: "result"})
+	for _, r := range "abcdefghijklmnop" {
 		s.Append(user(string(r)))
 	}
 	var inputs [][]schema.Message
@@ -101,15 +104,17 @@ func TestRunWindow(t *testing.T) {
 		return &reply, nil
 	})
 	e := NewAgentEngine(model, tools.NewRegistry(), "", false)
-	if err := e.Handle(t.Context(), &s, "l", nil); err != nil {
+	if err := e.Handle(t.Context(), &s, "q", nil); err != nil {
 		t.Fatal(err)
 	}
 	full := s.GetWorkingMemory(0)
-	if len(full) != 15 || len(inputs) != 2 {
+	if len(full) != 24 || len(inputs) != 2 {
 		t.Fatalf("%v %v", full, inputs)
 	}
-	for i, end := range []int{12, 14} {
-		if !reflect.DeepEqual(inputs[i], append([]schema.Message{prompt.Build("")}, full[6:end]...)) {
+	// The second window starts at result "old", whose call just fell out.
+	for i, start := range []int{1, 4} {
+		end := 21 + 2*i
+		if !reflect.DeepEqual(inputs[i], append([]schema.Message{prompt.Build("")}, full[start:end]...)) {
 			t.Fatal(inputs)
 		}
 	}
