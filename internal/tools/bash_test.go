@@ -181,9 +181,13 @@ func TestBashFailures(t *testing.T) {
 			}
 			r := NewRegistry()
 			r.Register(b)
+			failure := "tool execution failed"
+			if kind == "exit" {
+				failure = "bash: exit [已截断]"
+			}
 			for _, id := range []string{"F", "G"} {
 				v := r.Execute(t.Context(), schema.ToolCall{ID: id, Name: "bash", Arguments: []byte(versionArgs)})
-				if v.ToolCallID != id || v.IsError != (id == "F") || v.Output != map[string]string{"F": "tool execution failed", "G": "ok"}[id] {
+				if v.ToolCallID != id || v.IsError != (id == "F") || v.Output != map[string]string{"F": failure, "G": "ok"}[id] {
 					t.Fatal(v)
 				}
 			}
@@ -319,5 +323,47 @@ func TestOutputDeliveryFailure(t *testing.T) {
 				t.Fatal(entries, e)
 			}
 		}
+	}
+}
+
+func TestBashExitStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name, out string
+		err       error
+		want      string
+	}{
+		{"real exit 7", "", nil, "bash: exit"},
+		{"diagnostic", "/private/token: command not found PRIVATE", &BashError{Kind: "exit"}, "bash: exit\ncommand not found"},
+		{"timeout", "PRIVATE syntax error /secret", context.DeadlineExceeded, "bash: timeout\nsyntax error"},
+		{"invalid", "\xffPRIVATE", context.DeadlineExceeded, "bash: timeout"},
+		{"truncated", "permission denied" + strings.Repeat("私", 3000), &BashError{Kind: "exit"}, "bash: exit [已截断]\npermission denied"},
+		{"priority", "syntax error: /private: Permission denied", &BashError{Kind: "exit"}, "bash: exit\nPermission denied"},
+		{"private", "token=PRIVATE", &BashError{Kind: "exit"}, "bash: exit"},
+		{"cancel", "syntax error", context.Canceled, "tool execution failed"},
+		{"success", "syntax error", nil, "syntax error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			b, err := NewBashToolWithRunner(t.TempDir(), func(ctx context.Context, dir, _ string, w io.Writer) error {
+				calls++
+				if tc.name == "real exit 7" {
+					cmd := exec.CommandContext(ctx, "/bin/bash", "-c", "exit 7")
+					cmd.Dir = dir
+					cmd.Env = []string{"LC_ALL=C"}
+					cmd.Stdout = w
+					cmd.Stderr = w
+					return cmd.Run()
+				}
+				io.WriteString(w, tc.out)
+				return tc.err
+			})
+			must(t, err)
+			r := NewRegistry()
+			r.Register(b)
+			got := r.Execute(t.Context(), schema.ToolCall{ID: "test", Name: "bash", Arguments: []byte(versionArgs)})
+			if calls != 1 || got.ToolCallID != "test" || got.IsError != (tc.name != "success") || got.Output != tc.want {
+				t.Fatal(calls, got)
+			}
+		})
 	}
 }

@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -25,8 +27,9 @@ type BashTool struct {
 }
 
 type BashError struct {
-	Kind      string
-	Truncated bool
+	Kind       string
+	Truncated  bool
+	diagnostic string
 }
 
 func (e *BashError) Error() string {
@@ -47,7 +50,7 @@ func (e *BashError) Unwrap() error {
 	return nil
 }
 
-func bashFailure(ctx context.Context, err error, truncated bool) error {
+func bashFailure(ctx context.Context, err error, truncated bool) *BashError {
 	var exit *exec.ExitError
 	var safe *BashError
 	kind := "start"
@@ -69,7 +72,7 @@ func bashFailure(ctx context.Context, err error, truncated bool) error {
 			kind = safe.Kind
 		}
 	}
-	return &BashError{kind, truncated}
+	return &BashError{Kind: kind, Truncated: truncated}
 }
 
 func NewBashTool(workDir string) (*BashTool, error) {
@@ -132,9 +135,27 @@ func (t *BashTool) ExecutePreview(ctx context.Context, raw json.RawMessage) (str
 	err := t.run(ctx, t.dir, cmd, &buf)
 	truncated := buf.n > previewLimit
 	if err != nil || ctx.Err() != nil {
-		return "", truncated, bashFailure(ctx, err, truncated)
+		failure := bashFailure(ctx, err, truncated)
+		if failure.Kind == "exit" || failure.Kind == "timeout" {
+			// Only retain known phrases. Never carry command arguments or paths.
+			out, _, _ := buf.result()
+			for _, pattern := range safeDiagnostics {
+				if match := pattern.FindString(out); match != "" {
+					failure.diagnostic = strings.Clone(match)
+					break
+				}
+			}
+		}
+		return "", truncated, failure
 	}
 	return buf.result()
+}
+
+// Permission denial takes precedence over other output from the same command.
+var safeDiagnostics = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)permission denied`),
+	regexp.MustCompile(`(?i)command not found`),
+	regexp.MustCompile(`(?i)syntax error`),
 }
 
 // The last three bytes are lookahead only for a rune starting in the prefix.
@@ -157,7 +178,7 @@ func (p *commandPreview) result() (string, bool, error) {
 	for end < min(p.n, previewLimit) {
 		r, n := utf8.DecodeRune(p.data[end:p.n])
 		if r == utf8.RuneError && n == 1 {
-			return "", truncated, &BashError{"output", truncated}
+			return "", truncated, &BashError{Kind: "output", Truncated: truncated}
 		}
 		if end+n > previewLimit {
 			break
