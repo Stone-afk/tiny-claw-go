@@ -73,10 +73,10 @@ func runColors(t *testing.T, dir string, staleEdit bool, want ...string) {
 			last := h[len(h)-1]
 			id := ids[len(ids)-1]
 			result := reg.results[len(ids)-1]
-			if last.ToolCallID != id || result.ToolCallID != id || last.Content != result.Output || last.Role != schema.RoleUser {
+			if last.ToolCallID != id || result.ToolCallID != id || (!result.IsError && last.Content != result.Output) || last.Role != schema.RoleUser {
 				t.Fatal(last, result)
 			}
-			if result.IsError && (!staleEdit || id != "mark" || last.Content != "请重新读取文件") {
+			if result.IsError && (!staleEdit || id != "mark" || result.Output != "请重新读取文件" || !strings.HasPrefix(last.Content, result.Output+guide) || !strings.Contains(last.Content, "read_file")) {
 				t.Fatal(result)
 			}
 			seen[id] = last.Content

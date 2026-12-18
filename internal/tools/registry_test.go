@@ -105,3 +105,16 @@ func TestRegistryReplacement(t *testing.T) {
 		t.Fatal("registry isolation")
 	}
 }
+
+func TestRegistryPrivateError(t *testing.T) {
+	for _, name := range []string{"bash", "read_file", "edit_file"} {
+		t.Run(name, func(t *testing.T) {
+			r := NewRegistry()
+			r.Register(&probe{name: name, value: "PRIVATE", err: errors.New("permission denied: PRIVATE")})
+			got := r.Execute(t.Context(), schema.ToolCall{Name: name, ID: "F"})
+			if got != (schema.ToolResult{ToolCallID: "F", IsError: true, Output: "tool execution failed"}) {
+				t.Fatal(got)
+			}
+		})
+	}
+}

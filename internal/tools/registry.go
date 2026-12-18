@@ -54,7 +54,19 @@ func (r registry) Execute(ctx context.Context, call schema.ToolCall) schema.Tool
 	out, err := tool.Execute(ctx, call.Arguments)
 	if err != nil {
 		result.Output = "tool execution failed"
-		if call.Name == "edit_file" {
+		switch call.Name {
+		case "read_file":
+			if err == errMissing || err == errDenied {
+				result.Output = err.Error()
+			}
+		case "bash":
+			if failure, ok := err.(*BashError); ok && (failure.Kind == "exit" || failure.Kind == "timeout") {
+				result.Output = failure.Error()
+				if failure.diagnostic != "" {
+					result.Output += "\n" + failure.diagnostic
+				}
+			}
+		case "edit_file":
 			switch err {
 			case errAmbiguous:
 				result.Output = "请补充上下文"

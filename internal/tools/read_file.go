@@ -16,7 +16,22 @@ import (
 
 const previewLimit = 8000
 
-var errRead = errors.New("cannot preview file")
+var (
+	errRead    = errors.New("cannot preview file")
+	errMissing = errors.New("no such file or directory")
+	errDenied  = errors.New("permission denied")
+)
+
+func readFailure(err error) error {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return errMissing
+	case errors.Is(err, os.ErrPermission):
+		return errDenied
+	default:
+		return errRead
+	}
+}
 
 // ReadFileTool holds a root for one private, stable workspace.
 type ReadFileTool struct{ root *os.Root }
@@ -63,12 +78,15 @@ func (t *ReadFileTool) Execute(ctx context.Context, raw json.RawMessage) (out st
 		return "", errRead
 	}
 	before, err := t.root.Stat(path)
-	if err != nil || !before.Mode().IsRegular() {
+	if err != nil {
+		return "", readFailure(err)
+	}
+	if !before.Mode().IsRegular() {
 		return "", errRead
 	}
 	f, err := t.root.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return "", errRead
+		return "", readFailure(err)
 	}
 	defer func() {
 		if f.Close() != nil {

@@ -212,11 +212,15 @@ func executeBatch(ctx context.Context, registry tools.Registry, logger *log.Logg
 			return
 		}
 		result := registry.Execute(ctx, call)
+		finalOutput := result.Output
+		if result.IsError {
+			finalOutput = (session.RecoveryManager{}).AnalyzeAndInject(call.Name, result.Output)
+		}
 		if reporter != nil {
 			reporter.OnToolResult(ctx, label, preview(result.Output), result.IsError)
 		}
 		logger.Printf("tool_seq=%d is_error=%t", maxToolCalls-remaining+i+1, result.IsError)
-		observations[i] = schema.Message{Role: schema.RoleUser, Content: result.Output, ToolCallID: call.ID}
+		observations[i] = schema.Message{Role: schema.RoleUser, Content: finalOutput, ToolCallID: call.ID}
 	}
 	var wg sync.WaitGroup
 	var err error

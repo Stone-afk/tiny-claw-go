@@ -76,13 +76,13 @@ func TestReadFileRoot(t *testing.T) {
 	must(t, os.WriteFile(denied, []byte("hidden"), 0000))
 	before, err := os.ReadDir(a)
 	must(t, err)
-	reject := func(t *testing.T, call schema.ToolCall) {
+	reject := func(t *testing.T, call schema.ToolCall, want string) {
 		t.Helper()
 		done := make(chan schema.ToolResult, 1)
 		go func() { done <- r.Execute(t.Context(), call) }()
 		select {
 		case f := <-done:
-			if f.ToolCallID != "F" || !f.IsError || f.Output != "tool execution failed" {
+			if f.ToolCallID != "F" || !f.IsError || f.Output != want {
 				t.Fatal(f)
 			}
 		case <-time.After(2 * time.Second):
@@ -97,14 +97,20 @@ func TestReadFileRoot(t *testing.T) {
 		} else if !errors.Is(err, os.ErrPermission) {
 			t.Fatal(err)
 		}
-		reject(t, readCall("F", "private"))
+		reject(t, readCall("F", "private"), "permission denied")
 	})
 	for _, path := range []string{"", "missing", filepath.Join(a, "hello.txt"), "../hello.txt", "sub/../hello.txt", "C:/hello.txt", `C:\hello.txt`, "escape", "absolute", "broken", "loop", "sub", "pipe"} {
-		t.Run("path/"+filepath.Base(path), func(t *testing.T) { reject(t, readCall("F", path)) })
+		t.Run("path/"+filepath.Base(path), func(t *testing.T) {
+			want := "tool execution failed"
+			if path == "missing" || path == "broken" {
+				want = "no such file or directory"
+			}
+			reject(t, readCall("F", path), want)
+		})
 	}
 	for _, raw := range []string{"", "{", "{}", `{"PATH":"hello.txt"}`, `{"path":null}`, `{"path":4}`, `[]`} {
 		t.Run("args/"+raw, func(t *testing.T) {
-			reject(t, schema.ToolCall{ID: "F", Name: "read_file", Arguments: json.RawMessage(raw)})
+			reject(t, schema.ToolCall{ID: "F", Name: "read_file", Arguments: json.RawMessage(raw)}, "tool execution failed")
 		})
 	}
 	after, err := os.ReadDir(a)
