@@ -43,27 +43,29 @@ func TestRequestBudgetRounds(t *testing.T) {
 			return schema.ToolResult{Output: "short"}
 		},
 	}
-	e := NewAgentEngine(model, reg, "", true)
+	e := NewAgentEngine(model, reg, "", true, false)
 	builds := 0
-	e.buildPrompt = func(string) schema.Message { builds++; return sys }
+	e.buildPrompt = func(string, bool) schema.Message { builds++; return sys }
 	if err := e.Handle(t.Context(), &s, "5", nil); err != nil {
 		t.Fatal(err)
 	}
 	full := s.GetWorkingMemory(0)
-	if builds != 1 || len(requests) != 4 || len(full) != 13 || full[1].Content != logText || full[9].Content != logText {
+	if builds != 1 || len(requests) != 4 || len(full) != 11 || full[7].Content != "think" || full[10].Content != "again\ndone" || full[1].Content != logText || full[8].Content != logText {
 		t.Fatalf("builds=%d requests=%d history=%d or altered logs", builds, len(requests), len(full))
 	}
 	preview := logText[:500] + "\n\n...[内容过长，中间 3000 字节已被系统截断]...\n\n" + logText[3500:]
-	for i, end := range []int{7, 8, 11, 12} {
+	for i, end := range []int{7, 7, 10, 10} {
 		want := append([]schema.Message{sys}, full[:end]...)
+		if i%2 == 1 {
+			want = append(want, replies[i-1])
+		}
 		want[2].Content = preview
 		if i > 0 {
 			want[2].Content = "[早期工具结果已折叠，原文 4000 字节]"
 		}
 		if i >= 2 {
-			want[9] = action
-			want[10] = schema.Message{Role: schema.RoleUser, ToolCallID: "a", Content: preview}
-			want[11] = schema.Message{Role: schema.RoleUser, ToolCallID: "b", Content: "short"}
+			want[9] = schema.Message{Role: schema.RoleUser, ToolCallID: "a", Content: preview}
+			want[10] = schema.Message{Role: schema.RoleUser, ToolCallID: "b", Content: "short"}
 		}
 		if !reflect.DeepEqual(requests[i], want) {
 			t.Fatalf("request %d differs from expected window", i)
@@ -105,12 +107,12 @@ func TestRequestBudgetLimits(t *testing.T) {
 				reply := assistant(tc.thought)
 				return &reply, nil
 			})
-			e := NewAgentEngine(model, registryStub{}, "", tc.thought != "")
+			e := NewAgentEngine(model, registryStub{}, "", tc.thought != "", false)
 			if e.MaxRequestBytes != 3000 {
 				t.Fatal(e.MaxRequestBytes)
 			}
 			e.MaxRequestBytes = tc.limit
-			e.buildPrompt = func(string) schema.Message { return schema.Message{Role: schema.RoleSystem, Content: tc.system} }
+			e.buildPrompt = func(string, bool) schema.Message { return schema.Message{Role: schema.RoleSystem, Content: tc.system} }
 			before := s.GetWorkingMemory(0)
 			err := e.Handle(t.Context(), &s, tc.input, nil)
 			if calls != tc.calls {
@@ -127,9 +129,7 @@ func TestRequestBudgetLimits(t *testing.T) {
 				t.Fatalf("got %v want %s", err, want)
 			}
 			history := append(before, user(tc.input))
-			if tc.calls > 0 {
-				history = append(history, assistant(tc.thought))
-			}
+
 			if !reflect.DeepEqual(s.GetWorkingMemory(0), history) {
 				t.Fatal("original history changed")
 			}

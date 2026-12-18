@@ -36,13 +36,13 @@ func TestReporterMetadataPrivacy(t *testing.T) {
 	model := modelFunc(func(_ context.Context, h []schema.Message) (*schema.Message, error) {
 		m := &schema.Message{Role: schema.RoleAssistant}
 		switch len(h) {
-		case 2, 5:
+		case 2, 4:
 			m.Content = plan
 		case 3:
 			// The Action contains no message. Only its tool metadata reuses data.
 			m.ToolCalls = []schema.ToolCall{{ID: h[1].Content, Name: h[2].Content, Arguments: []byte("{}")}}
-		case 6:
-			rejected = h[4].ToolCallID == prompt && h[4].Content == "unknown tool"
+		case 5:
+			rejected = h[3].ToolCallID == prompt && h[3].Content == "unknown tool"
 			m.Content = "done"
 		default:
 			return nil, errors.New("unexpected history")
@@ -50,7 +50,7 @@ func TestReporterMetadataPrivacy(t *testing.T) {
 		return m, nil
 	})
 	err = WithSample(func(dir string, r tools.Registry) error {
-		b, err := NewBot(t.Context(), "test-token", "", time.Minute, engine.NewAgentEngine(model, r, dir, true),
+		b, err := NewBot(t.Context(), "test-token", "", time.Minute, engine.NewAgentEngine(model, r, dir, true, false),
 			func(_ context.Context, _, text string) error {
 				sent = append(sent, text)
 				if text == "done" {

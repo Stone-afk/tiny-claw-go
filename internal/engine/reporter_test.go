@@ -52,7 +52,7 @@ func TestReporterParallelPreviews(t *testing.T) {
 			}
 		case 4:
 			for i, id := range []string{"A", "B"} {
-				if h[4+i].ToolCallID != id || h[4+i].Content != output(id) {
+				if h[3+i].ToolCallID != id || h[3+i].Content != output(id) {
 					t.Fatalf("lost observation: %#v", h)
 				}
 			}
@@ -61,7 +61,7 @@ func TestReporterParallelPreviews(t *testing.T) {
 		return m, nil
 	})
 	r := &traceReporter{}
-	if err := NewAgentEngine(model, registry, "", true).Handle(t.Context(), fresh(""), "prompt", r); err != nil {
+	if err := NewAgentEngine(model, registry, "", true, false).Handle(t.Context(), fresh(""), "prompt", r); err != nil {
 		t.Fatal(err)
 	}
 	got := r.events

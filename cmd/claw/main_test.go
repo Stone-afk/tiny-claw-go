@@ -1233,3 +1233,74 @@ func TestTerminalDemoIsolation(t *testing.T) {
 	})
 	t.Run("local", func(t *testing.T) { checkDemoIsolation(t, bin, "1") })
 }
+
+func TestCLIPlanMode(t *testing.T) {
+	for _, mode := range []string{"", "1"} {
+		t.Run("mode="+mode, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			if err := os.WriteFile("config.local.yaml", []byte("LLM_API_KEY: fake"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("LLM_PROTOCOL", "openai")
+			t.Setenv("CLAW_PLAN_MODE", mode)
+			files := []string{"PLAN.md", "TODO.md"}
+			bodies := []string{"colors", "- [ ] generate"}
+			requests := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Messages []struct{ Content string }
+					Tools    []struct{ Function struct{ Name string } }
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				names := map[string]bool{}
+				for _, tool := range req.Tools {
+					names[tool.Function.Name] = true
+				}
+				enabled := mode == "1"
+				if !names["get_weather"] || strings.Contains(req.Messages[0].Content, "PLAN.md") != enabled {
+					t.Error(names, req.Messages)
+				}
+				for _, name := range []string{"read_file", "write_file", "edit_file"} {
+					if names[name] != enabled {
+						t.Error(names)
+					}
+				}
+				i := requests
+				requests++
+				w.Header().Set("Content-Type", "application/json")
+				if enabled && i < len(files) {
+					if i == 1 && req.Messages[len(req.Messages)-1].Content != "PLAN.md" {
+						t.Error("missing plan result")
+					}
+					args, _ := json.Marshal(map[string]string{"path": files[i], "content": bodies[i]})
+					fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"create%d","type":"function","function":{"name":"write_file","arguments":%q}}]}}]}`, i, args)
+					return
+				}
+				fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"done"}}]}`)
+			}))
+			t.Setenv("LLM_BASE_URL", server.URL)
+			err := run(t.Context(), []string{"colors"})
+			server.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "" {
+				if _, err := os.Stat("workspace"); !os.IsNotExist(err) || requests != 1 {
+					t.Fatal(err, requests)
+				}
+				return
+			}
+			if requests != 3 {
+				t.Fatal(requests)
+			}
+			for i, name := range files {
+				if got, err := os.ReadFile("workspace/" + name); err != nil || string(got) != bodies[i] {
+					t.Fatal(name, string(got), err)
+				}
+			}
+		})
+	}
+}

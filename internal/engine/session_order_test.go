@@ -32,7 +32,7 @@ func TestSessionRunOrdering(t *testing.T) {
 			reply := assistant(q + "!")
 			return &reply, nil
 		})
-		e := NewAgentEngine(model, tools.NewRegistry(), "", false)
+		e := NewAgentEngine(model, tools.NewRegistry(), "", false, false)
 		done := make(chan error, 3)
 		submit := func(s *session.Session, q string) {
 			run := e.Enqueue(t.Context(), s, q, nil)

@@ -23,7 +23,7 @@ func TestChallengeValueRoundTrip(t *testing.T) {
 				runs.Add(1)
 				return &schema.Message{Role: schema.RoleAssistant, Content: "unexpected"}, nil
 			})
-			b, err := NewBot(t.Context(), "test-token", mode.key, time.Minute, engine.NewAgentEngine(f, tools.NewRegistry(), "sample", false), func(context.Context, string, string) error { sends.Add(1); return nil })
+			b, err := NewBot(t.Context(), "test-token", mode.key, time.Minute, engine.NewAgentEngine(f, tools.NewRegistry(), "sample", false, false), func(context.Context, string, string) error { sends.Add(1); return nil })
 			if err != nil {
 				t.Fatal(err)
 			}
