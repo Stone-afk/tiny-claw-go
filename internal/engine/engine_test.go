@@ -347,12 +347,13 @@ func TestRealDispatchAndBudget(t *testing.T) {
 				}
 				return &schema.Message{Role: schema.RoleAssistant, ToolCalls: calls}, nil
 			}
-			if rounds != 2 || len(r.results) != 8 {
+			if rounds != 2 || len(r.results) != 8 || len(h) != 12 {
 				t.Fatal("dispatch count", rounds, len(r.results))
 			}
+			checkReminder(t, h[len(h)-1], "read_file")
 			for i, id := range []string{"F", "G", "3", "4", "5", "6", "7", "8"} {
 				got := r.results[i]
-				msg := h[len(h)-8+i]
+				msg := h[3+i]
 				if got.ToolCallID != id || got.IsError != (id != "G") || got.Output == "" || id == "G" && got.Output != "ok" || msg.Role != schema.RoleUser || msg.ToolCallID != id || msg.Content != got.Output {
 					t.Fatal(got, msg)
 				}

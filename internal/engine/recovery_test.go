@@ -87,7 +87,7 @@ func TestRecoveryInRun(t *testing.T) {
 }
 
 // Return the next provider request after a single batch.
-func recoveryBatch(t *testing.T, dir string, reg tools.Registry, reporter Reporter, batch ...schema.ToolCall) []schema.Message {
+func recoveryBatch(t *testing.T, dir string, reg tools.Registry, reporter Reporter, reminderTool string, batch ...schema.ToolCall) []schema.Message {
 	t.Helper()
 	rounds := 0
 	var observations []schema.Message
@@ -96,7 +96,14 @@ func recoveryBatch(t *testing.T, dir string, reg tools.Registry, reporter Report
 		if rounds == 1 {
 			return &schema.Message{Role: schema.RoleAssistant, ToolCalls: batch}, nil
 		}
-		observations = h[len(h)-len(batch):]
+		if reminderTool != "" {
+			checkReminder(t, h[len(h)-1], reminderTool)
+			h = h[:len(h)-1]
+		}
+		if len(h) != 3+len(batch) {
+			t.Fatal(h)
+		}
+		observations = h[3:]
 		for i, m := range observations {
 			if m.ToolCallID != batch[i].ID || m.Role != schema.RoleUser {
 				t.Fatal(m)
@@ -149,7 +156,7 @@ func TestRecoveryReverseReads(t *testing.T) {
 			}
 			return schema.ToolResult{ToolCallID: c.ID, Output: raw, IsError: true}
 		}}
-	obs := recoveryBatch(t, t.TempDir(), reg, r,
+	obs := recoveryBatch(t, t.TempDir(), reg, r, "",
 		schema.ToolCall{ID: "A", Name: "read_file", Arguments: []byte("{}")},
 		schema.ToolCall{ID: "B", Name: "read_file", Arguments: []byte("{}")})
 	if !strings.HasPrefix(obs[0].Content, raw+guide) || !strings.Contains(obs[0].Content, "相对路径") || obs[1].Content != success {
@@ -209,7 +216,7 @@ func TestRecoveryDispatch(t *testing.T) {
 		batch = append(batch, schema.ToolCall{ID: "permission", Name: "read_file", Arguments: []byte(`{"path":"private"}`)})
 		actions = append(actions, "停止")
 	}
-	obs := recoveryBatch(t, dir, reg, nil, batch...)
+	obs := recoveryBatch(t, dir, reg, nil, "bash", batch...)
 	if len(reg.results) != len(batch) || runs != len(steps) {
 		t.Fatal(reg.results, runs)
 	}
