@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stone/tiny-claw-go/internal/observability"
 	"github.com/stone/tiny-claw-go/internal/schema"
 )
 
@@ -159,6 +160,43 @@ func TestMiddlewareOrder(t *testing.T) {
 			got := r.Execute(ctx, call)
 			if order != tc.order || got.ToolCallID != "id" || got.Output != tc.output || got.IsError != (tc.calls == 0) || p.calls != tc.calls || string(call.Arguments) != "123" || p.calls > 0 && p.args != "123" {
 				t.Fatal(order, got, p)
+			}
+		})
+	}
+}
+
+func TestTraceToolStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason, status, output string
+		calls                        int
+	}{
+		{"unknown", "", "error", "unknown tool", 0},
+		{"deny", "", "intercepted", "tool denied", 0},
+		{"deny", "PRIVATE", "intercepted", "PRIVATE", 0},
+		{"failure", "", "error", "tool execution failed", 1},
+		{"success", "", "ok", "PRIVATE", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, turn := observability.StartSpan(t.Context(), "Turn-1")
+			r := NewRegistry()
+			p := &probe{name: "read_file", value: "PRIVATE"}
+			if tc.name == "failure" {
+				p.err = errors.New("PRIVATE")
+			}
+			if tc.name != "unknown" {
+				r.Register(p)
+			} else {
+				p.name = "PRIVATE"
+			}
+			r.Use(func(context.Context, schema.ToolCall) (bool, string) { return tc.name != "deny", tc.reason })
+			got := r.Execute(ctx, schema.ToolCall{ID: "PRIVATE-id", Name: p.name, Arguments: json.RawMessage("PRIVATE{")})
+			if got.ToolCallID != "PRIVATE-id" || got.IsError != (tc.status != "ok") || got.Output != tc.output || p.calls != tc.calls || len(turn.Children) != 1 {
+				t.Fatal(got, p.calls)
+			}
+			span := turn.Children[0]
+			data, err := json.Marshal(span)
+			if err != nil || bytes.Contains(data, []byte("PRIVATE")) || span.EndTime.IsZero() || span.Attributes["status"] != tc.status || (span.Attributes["intercepted"] == true) != (tc.name == "deny") || span.Attributes["args_summary"] == nil {
+				t.Fatal(string(data), err)
 			}
 		})
 	}

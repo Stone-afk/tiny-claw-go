@@ -28,7 +28,8 @@ func TestActionBatch(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				ctx, cancel := context.WithCancel(t.Context())
+				type key struct{}
+				ctx, cancel := context.WithCancel(context.WithValue(t.Context(), key{}, "value"))
 				defer cancel()
 				action := schema.Message{Role: schema.RoleAssistant}
 				gates := make(map[string]chan struct{})
@@ -45,7 +46,7 @@ func TestActionBatch(t *testing.T) {
 				}
 				started := make(chan string, len(gates))
 				registry := registryStub{execute: func(got context.Context, call schema.ToolCall) schema.ToolResult {
-					if got != ctx {
+					if got.Done() != ctx.Done() || got.Value(key{}) != "value" {
 						t.Error("context changed")
 					}
 					started <- call.ID

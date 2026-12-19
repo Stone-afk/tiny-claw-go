@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	session "github.com/stone/tiny-claw-go/internal/context"
+	"github.com/stone/tiny-claw-go/internal/observability"
 	"github.com/stone/tiny-claw-go/internal/provider"
 	"github.com/stone/tiny-claw-go/internal/schema"
 	"github.com/stone/tiny-claw-go/internal/tools"
@@ -69,6 +70,14 @@ func (e *AgentEngine) Handle(ctx context.Context, s *session.Session, input stri
 
 // Run requires the caller to own the turn and have appended the user input.
 func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Reporter) (err error) {
+	ctx, run := observability.StartRun(ctx, s.ID)
+	logger := log.New(os.Stderr, "", log.LstdFlags)
+	defer func() {
+		run.EndSpan(observability.Status(err))
+		if exportErr := observability.ExportTraceToFile(s.WorkDir, run); exportErr != nil {
+			logger.Printf("trace export failed: %v", exportErr)
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -86,7 +95,6 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 	if registry == nil {
 		return errors.New("missing workspace registry")
 	}
-	logger := log.New(os.Stderr, "", log.LstdFlags)
 	logger.Print(`starting task work_dir="[redacted]"`)
 	system := e.buildPrompt(s.WorkDir, e.PlanMode)
 	compactor := session.NewCompactor(e.MaxRequestBytes, 6)
@@ -96,13 +104,9 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 	if maxTurns <= 0 {
 		maxTurns = maxToolCalls + 1
 	}
-	for round := 1; ; round++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if round > maxTurns {
-			return fmt.Errorf("%w (%d)", ErrTurnLimit, maxTurns)
-		}
+	runTurn := func(round int) (done bool, err error) {
+		ctx, turn := observability.StartSpan(ctx, fmt.Sprintf("Turn-%d", round))
+		defer func() { turn.EndSpan(observability.Status(err)) }()
 		stages := []string{"Action"}
 		if e.EnableThinking {
 			stages = []string{"Thinking", "Action"}
@@ -112,7 +116,7 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 		var labels map[string]string
 		for _, stage := range stages {
 			if err := ctx.Err(); err != nil {
-				return err
+				return false, err
 			}
 			var definitions []schema.ToolDefinition
 			if stage == "Action" {
@@ -127,7 +131,7 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 			} else if reporter != nil {
 				reporter.OnThinking(ctx)
 				if err := ctx.Err(); err != nil {
-					return err
+					return false, err
 				}
 			}
 			logger.Printf("round=%d stage=%s", round, stage)
@@ -141,7 +145,7 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 			}
 			reply, err = e.generate(ctx, stage, compactor, history, definitions)
 			if err != nil {
-				return err
+				return false, err
 			}
 			if stage == "Thinking" {
 				thought = reply.Content
@@ -161,15 +165,15 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 			reporter.OnMessage(ctx, reply.Content)
 		}
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 		if len(reply.ToolCalls) == 0 {
 			logger.Printf("task complete")
-			return nil
+			return true, nil
 		}
 		results, err := executeBatch(ctx, registry, logger, reporter, labels, reply.ToolCalls, maxToolCalls-calls)
 		if err != nil {
-			return err
+			return false, err
 		}
 		calls += len(results)
 		group := observationGroup(record, results)
@@ -179,18 +183,41 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 				s.Append(*reminder)
 			}
 		}
+		return false, nil
+	}
+	for round := 1; ; round++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if round > maxTurns {
+			return fmt.Errorf("%w (%d)", ErrTurnLimit, maxTurns)
+		}
+		done, err := runTurn(round)
+		if done || err != nil {
+			return err
+		}
 	}
 }
 
-func (e *AgentEngine) generate(ctx context.Context, stage string, compactor *session.Compactor, history []schema.Message, definitions []schema.ToolDefinition) (*schema.Message, error) {
+func (e *AgentEngine) generate(ctx context.Context, stage string, compactor *session.Compactor, history []schema.Message, definitions []schema.ToolDefinition) (reply *schema.Message, err error) {
 	history = compactor.Compact(history)
+	parent := observability.CurrentSpan(ctx)
+	if parent != nil && stage != "Subagent" {
+		parent.AddAttribute("context_message_count", len(history))
+	}
 	if size := session.EstimateBytes(history); size > compactor.MaxChars {
 		return nil, fmt.Errorf("%s request byte budget exceeded (estimated=%d, limit=%d)", stage, size, compactor.MaxChars)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	reply, err := e.provider.Generate(ctx, history, definitions)
+	if parent != nil {
+		var span *observability.Span
+		ctx, span = observability.StartSpan(ctx, "LLM."+stage)
+		span.AddAttribute("context_message_count", len(history))
+		defer func() { span.EndSpan(observability.Status(err)) }()
+	}
+	reply, err = e.provider.Generate(ctx, history, definitions)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", stage, err)
 	}
