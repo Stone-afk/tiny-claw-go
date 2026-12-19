@@ -38,46 +38,116 @@ func childReader(t *testing.T, dir string) tools.Registry {
 	return child
 }
 
-// These scripts issue one call per turn. Observe both sides of the real
-// registry so a model response alone cannot stand in for a tool result.
-type delegationRegistry struct {
-	tools.Registry
-	calls   []schema.ToolCall
-	results []schema.ToolResult
-}
-
-func (r *delegationRegistry) Execute(ctx context.Context, c schema.ToolCall) schema.ToolResult {
-	snapshot := c
-	snapshot.Arguments = slices.Clone(c.Arguments)
-	r.calls = append(r.calls, snapshot)
-	result := r.Registry.Execute(ctx, c)
-	r.results = append(r.results, result)
-	return result
-}
-
-func (r *delegationRegistry) check(t *testing.T, n int, call schema.ToolCall, output string, failed bool) {
-	t.Helper()
-	want := schema.ToolResult{ToolCallID: call.ID, Output: output, IsError: failed}
-	if len(r.calls) != n || len(r.results) != n || !reflect.DeepEqual(r.calls[n-1], call) || r.results[n-1] != want {
-		t.Fatalf("want #%d %+v -> %+v, got %+v / %+v", n, call, want, r.calls, r.results)
-	}
-}
+const (
+	indexFile      = "docs/index.txt"
+	buildFile      = "legacy/build.txt"
+	buildContents  = "release=DEMO-17\nCHILD_ONLY"
+	releaseSummary = "legacy/build.txt release=DEMO-17"
+	delegatedTask  = "查发布号"
+)
 
 func TestSubagentDelegation(t *testing.T) {
-	t.Run("report", func(t *testing.T) { testDelegation(t, false) })
-	t.Run("exhausted", func(t *testing.T) { testDelegation(t, true) })
+	t.Run("report", testDelegationReport)
+	t.Run("exhausted", testDelegationExhausted)
 }
 
-func testDelegation(t *testing.T, exhausted bool) {
-	const (
-		index    = "docs/index.txt"
-		build    = "legacy/build.txt"
-		evidence = "release=DEMO-17\nCHILD_ONLY"
-		summary  = "legacy/build.txt release=DEMO-17"
-		task     = "查发布号"
+func testDelegationReport(t *testing.T) {
+	f := newDelegationFixture(t)
+	var indexRead, buildRead, write schema.ToolCall
+	var path, summary string
+
+	f.run(t, 6, func(turn int, lastContent string) *schema.Message {
+		switch turn {
+		// 主助手委派调查。
+		case 1:
+			return subReply("", f.delegate)
+		// 子助手先读索引，再按索引回执读取证据。
+		case 2:
+			indexRead = readCall(1, indexFile)
+			return subReply("", indexRead)
+		case 3:
+			f.child.requireSuccess(t, indexRead, buildFile)
+			path = lastContent
+			buildRead = readCall(2, path)
+			return subReply("", buildRead)
+		case 4:
+			f.child.requireSuccess(t, buildRead, buildContents)
+			release, _, _ := strings.Cut(lastContent, "\n")
+			return subReply(path + " " + release)
+		// 主助手收到摘要才写报告，确认落盘后再回答用户。
+		case 5:
+			f.requireNoReport(t)
+			f.parent.requireSuccess(t, f.delegate, releaseSummary)
+			summary = lastContent
+			write = subCall("W", "write_file", map[string]string{"path": "report.md", "content": summary})
+			return subReply("", write)
+		case 6:
+			f.parent.requireSuccess(t, write, "report.md")
+			data, err := os.ReadFile(f.report)
+			if err != nil || string(data) != releaseSummary {
+				t.Fatalf("report.md = %q, err = %v", data, err)
+			}
+			return subReply("已写入 " + lastContent + "：" + summary)
+		}
+		t.Fatalf("unexpected turn %d", turn)
+		return nil
+	})
+	f.requireAnswer(t, "已写入 report.md："+releaseSummary,
+		"spawn_subagent:false:"+releaseSummary,
+		"write_file"+string(write.Arguments),
+		"write_file:false:report.md",
 	)
+}
+
+func testDelegationExhausted(t *testing.T) {
+	f := newDelegationFixture(t)
+	var read schema.ToolCall
+	path := indexFile
+	const lastRead = 1 + 10 // 主助手委派一次，子助手连续读十次。
+	f.run(t, lastRead+1, func(turn int, lastContent string) *schema.Message {
+		switch turn {
+		case 1:
+			return subReply("", f.delegate)
+		case 2:
+			read = readCall(1, indexFile)
+		case 3:
+			f.child.requireSuccess(t, read, buildFile)
+			path = lastContent
+			read = readCall(2, path)
+		case lastRead + 1:
+			// 第十次读取完成后必须回到主助手，不能再发起子推理。
+			f.child.requireSuccess(t, read, buildContents)
+			f.parent.requireResult(t, f.delegate, schema.ToolResult{
+				ToolCallID: f.delegate.ID, IsError: true, Output: "tool execution failed",
+			})
+			f.requireNoReport(t)
+			return subReply("委派失败")
+		default:
+			f.child.requireSuccess(t, read, buildContents)
+			read = readCall(turn-1, path)
+		}
+		return subReply("", read)
+	})
+	f.requireNoReport(t)
+	f.requireAnswer(t, "委派失败", "spawn_subagent:true:tool execution failed")
+}
+
+func readCall(round int, path string) schema.ToolCall {
+	return subCall(fmt.Sprintf("R%d", round), "read_file", map[string]string{"path": path})
+}
+
+type delegationFixture struct {
+	parent, child *delegationRegistry
+	session       *session.Session
+	reporter      *traceReporter
+	delegate      schema.ToolCall
+	report        string
+}
+
+func newDelegationFixture(t *testing.T) *delegationFixture {
+	t.Helper()
 	dir := t.TempDir()
-	for path, data := range map[string]string{index: build, build: evidence} {
+	for path, data := range map[string]string{indexFile: buildFile, buildFile: buildContents} {
 		file := filepath.Join(dir, path)
 		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
 			t.Fatal(err)
@@ -86,149 +156,149 @@ func testDelegation(t *testing.T, exhausted bool) {
 			t.Fatal(err)
 		}
 	}
-
-	parent := &delegationRegistry{Registry: tools.NewRegistry()}
-	child := &delegationRegistry{Registry: childReader(t, dir)}
+	parent, child := tools.NewRegistry(), childReader(t, dir)
 	writer, err := tools.NewWriteFileTool(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer writer.Close()
+	t.Cleanup(func() { writer.Close() })
 	parent.Register(writer)
-	if got := child.Registry.Execute(t.Context(), subCall("bad", "write_file", map[string]string{"path": "report.md", "content": "bad"})); !got.IsError || got.ToolCallID != "bad" {
+	denied := subCall("bad", "write_file", map[string]string{"path": "report.md", "content": "bad"})
+	if got := child.Execute(t.Context(), denied); !got.IsError || got.ToolCallID != denied.ID {
 		t.Fatal(got)
 	}
-	report := filepath.Join(dir, "report.md")
-	noReport := func() {
-		t.Helper()
-		if _, err := os.Stat(report); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expected no report, stat: %v", err)
-		}
+
+	return &delegationFixture{
+		parent:   &delegationRegistry{Registry: parent, input: "MAIN_ONLY"},
+		child:    &delegationRegistry{Registry: child, input: delegatedTask},
+		session:  &session.Session{WorkDir: dir},
+		reporter: &traceReporter{},
+		delegate: subCall("D", "spawn_subagent", map[string]string{"task_prompt": delegatedTask}),
+		report:   filepath.Join(dir, "report.md"),
 	}
-	s := &session.Session{WorkDir: dir}
-	reporter := &traceReporter{}
-	delegate := subCall("D", "spawn_subagent", map[string]string{"task_prompt": task})
-	mainHistory := []schema.Message{{Role: schema.RoleUser, Content: "MAIN_ONLY"}}
-	childHistory := []schema.Message{{Role: schema.RoleUser, Content: task}}
-	// Keep immutable snapshots even if later turns reuse message slices.
+}
+
+func (f *delegationFixture) requireNoReport(t *testing.T) {
+	t.Helper()
+	if _, err := os.Stat(f.report); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no report, stat: %v", err)
+	}
+}
+
+func (f *delegationFixture) requireAnswer(t *testing.T, answer string, events ...string) {
+	t.Helper()
+	want := append([]string{"spawn_subagent" + string(f.delegate.Arguments)}, events...)
+	if !slices.Equal(f.reporter.events, append(want, answer)) {
+		t.Fatalf("reporter: %q", f.reporter.events)
+	}
+	history := append(f.parent.history, *subReply(answer))
+	if got := f.session.GetWorkingMemory(0); !reflect.DeepEqual(got, history) {
+		t.Fatalf("final session: %+v", got)
+	}
+}
+
+// 每次 Generate 对应一个步骤。先核对模型实际收到的请求，再让脚本作答。
+func (f *delegationFixture) run(t *testing.T, turns int, reply func(turn int, lastContent string) *schema.Message) {
+	t.Helper()
+	for _, r := range []*delegationRegistry{f.parent, f.child} {
+		r.history = []schema.Message{{Role: schema.RoleUser, Content: r.input}}
+	}
 	var requests []string
-	checkHistory := func(h, want []schema.Message, forbidden string) {
-		t.Helper()
+	model := providerFunc(func(h []schema.Message, defs []schema.ToolDefinition) (*schema.Message, error) {
 		raw, err := json.Marshal(h)
 		if err != nil {
 			t.Fatal(err)
 		}
 		requests = append(requests, string(raw))
-		if strings.Contains(string(raw), forbidden) || len(h) == 0 || h[0].Role != schema.RoleSystem ||
-			strings.TrimSpace(h[0].Content) == "" || len(h[0].ToolCalls) != 0 || h[0].ToolCallID != "" || !reflect.DeepEqual(h[1:], want) {
-			t.Fatalf("history = %+v, want system followed by %+v", h, want)
+		turn := len(requests)
+		if turn > turns {
+			t.Fatalf("unexpected request #%d", turn)
 		}
-	}
-	pair := func(c schema.ToolCall, output string) []schema.Message {
-		return []schema.Message{*subReply("", c), {Role: schema.RoleUser, ToolCallID: c.ID, Content: output}}
-	}
-	var mainTurns, childTurns int
-	path := index
-	var read, write schema.ToolCall
-	model := providerFunc(func(h []schema.Message, defs []schema.ToolDefinition) (*schema.Message, error) {
-		names := []string{}
+
+		var names []string
 		for _, d := range defs {
 			names = append(names, d.Name)
 		}
 		slices.Sort(names)
-		if slices.Equal(names, []string{"read_file"}) {
-			childTurns++
-			if childTurns > 10 || mainTurns != 1 || !reflect.DeepEqual(parent.calls, []schema.ToolCall{delegate}) || len(parent.results) != 0 || !reflect.DeepEqual(s.GetWorkingMemory(0), mainHistory) {
-				t.Fatalf("unexpected child turn %d during main turn %d: %+v", childTurns, mainTurns, parent)
-			}
-			if childTurns > 1 {
-				output := build
-				if childTurns > 2 {
-					output = evidence
-				}
-				child.check(t, childTurns-1, read, output, false)
-				childHistory = append(childHistory, pair(read, output)...)
-			}
-			checkHistory(h, childHistory, "MAIN_ONLY")
-
-			if childTurns == 2 {
-				path = h[len(h)-1].Content
-			}
-
-			if childTurns == 3 && !exhausted {
-				line, _, _ := strings.Cut(h[len(h)-1].Content, "\n")
-				return subReply(path + " " + line), nil
-			}
-			read = subCall(fmt.Sprintf("R%d", childTurns), "read_file", map[string]string{"path": path})
-			return subReply("", read), nil
+		if got := f.session.GetWorkingMemory(0); !reflect.DeepEqual(got, f.parent.history) {
+			t.Fatalf("main session at request #%d: %+v", turn, got)
 		}
-		if !slices.Equal(names, []string{"spawn_subagent", "write_file"}) {
-			t.Fatal(names)
-		}
-		mainTurns++
-		switch mainTurns {
-		case 1:
-			checkHistory(h, mainHistory, "CHILD_ONLY")
-			return subReply("", delegate), nil
-		case 2:
-			noReport()
-			output, turns := summary, 3
-			if exhausted {
-				output, turns = "tool execution failed", 10
-				child.check(t, 10, read, evidence, false)
+		switch {
+		case slices.Equal(names, []string{"read_file"}):
+			if !reflect.DeepEqual(f.parent.lastCall, f.delegate) || f.parent.result.ToolCallID != "" {
+				t.Fatalf("child request #%d outside delegation", turn)
 			}
-			if childTurns != turns {
-				t.Fatalf("child turns = %d, want %d", childTurns, turns)
-			}
-			parent.check(t, 1, delegate, output, exhausted)
-			mainHistory = append(mainHistory, pair(delegate, output)...)
-			checkHistory(h, mainHistory, "CHILD_ONLY")
-			if exhausted {
-				return subReply("委派失败"), nil
-			}
-			write = subCall("W", "write_file", map[string]string{"path": "report.md", "content": h[len(h)-1].Content})
-			return subReply("", write), nil
-		case 3:
-			parent.check(t, 2, write, "report.md", false)
-			mainHistory = append(mainHistory, pair(write, "report.md")...)
-			checkHistory(h, mainHistory, "CHILD_ONLY")
-			data, err := os.ReadFile(report)
-			if err != nil || string(data) != summary {
-				t.Fatal(string(data), err)
-			}
-			return subReply("已写入 " + h[len(h)-1].Content + "：" + h[len(h)-3].Content), nil
+			f.child.checkRequest(t, h, string(raw), "MAIN_ONLY")
+		case slices.Equal(names, []string{"spawn_subagent", "write_file"}):
+			f.parent.checkRequest(t, h, string(raw), "CHILD_ONLY")
 		default:
-			t.Fatalf("unexpected main turn %d", mainTurns)
-			return nil, nil
+			t.Fatalf("request #%d: unexpected tools %v", turn, names)
 		}
+		return reply(turn, h[len(h)-1].Content), nil
 	})
-	e := NewAgentEngine(model, parent, dir, false, false)
-	parent.Register(tools.NewSubagentTool(e, child, nil))
-	if err := e.Handle(t.Context(), s, "MAIN_ONLY", reporter); err != nil {
+	engine := NewAgentEngine(model, f.parent, f.session.WorkDir, false, false)
+	f.parent.Register(tools.NewSubagentTool(engine, f.child, nil))
+	if err := engine.Handle(t.Context(), f.session, f.parent.input, f.reporter); err != nil {
 		t.Fatal(err)
 	}
-	wantRequests := 6
-	if exhausted {
-		wantRequests = 12
+	if len(requests) != turns {
+		t.Fatalf("want %d requests, got %d", turns, len(requests))
 	}
-	if len(requests) != wantRequests {
-		t.Fatalf("want %d requests, got %d: %v", wantRequests, len(requests), requests)
+}
+
+// 每轮只调用一个工具。用真实注册表的结果还原下一轮应收到的历史。
+type delegationRegistry struct {
+	tools.Registry
+	input      string
+	history    []schema.Message
+	lastCall   schema.ToolCall
+	result     schema.ToolResult
+	executions int
+	checked    int
+}
+
+func (r *delegationRegistry) Execute(ctx context.Context, c schema.ToolCall) schema.ToolResult {
+	r.executions++
+	r.lastCall = c
+	r.lastCall.Arguments = slices.Clone(c.Arguments)
+	result := r.Registry.Execute(ctx, c)
+	r.result = result
+	r.history = append(r.history, *subReply("", r.lastCall), schema.Message{
+		Role: schema.RoleUser, ToolCallID: result.ToolCallID, Content: result.Output,
+	})
+	return result
+}
+
+func (r *delegationRegistry) checkRequest(t *testing.T, h []schema.Message, raw, forbidden string) {
+	t.Helper()
+	if len(h) == 0 || h[0].Role != schema.RoleSystem || strings.TrimSpace(h[0].Content) == "" {
+		t.Fatal("missing system prompt")
 	}
-	answer := "已写入 report.md：" + summary
-	events := []string{"spawn_subagent" + string(delegate.Arguments)}
-	if exhausted {
-		noReport()
-		answer = "委派失败"
-		events = append(events, "spawn_subagent:true:tool execution failed")
-	} else {
-		events = append(events, "spawn_subagent:false:"+summary, "write_file"+string(write.Arguments), "write_file:false:report.md")
+	if len(h[0].ToolCalls) != 0 || h[0].ToolCallID != "" || strings.Contains(raw, forbidden) {
+		t.Fatalf("unexpected tool or leaked marker in %s", raw)
 	}
-	if !slices.Equal(reporter.events, append(events, answer)) {
-		t.Fatalf("reporter: %q", reporter.events)
+	if !reflect.DeepEqual(h[1:], r.history) {
+		t.Fatalf("request history = %+v, want %+v", h[1:], r.history)
 	}
-	if got := s.GetWorkingMemory(0); !reflect.DeepEqual(got, append(mainHistory, *subReply(answer))) {
-		t.Fatalf("final session: %+v", got)
+}
+
+func (r *delegationRegistry) requireSuccess(t *testing.T, call schema.ToolCall, output string) {
+	t.Helper()
+	r.requireResult(t, call, schema.ToolResult{ToolCallID: call.ID, Output: output})
+}
+
+func (r *delegationRegistry) requireResult(t *testing.T, call schema.ToolCall, want schema.ToolResult) {
+	t.Helper()
+	if r.executions != r.checked+1 {
+		t.Fatalf("%s: expected exactly one new call, got %d", call.ID, r.executions-r.checked)
 	}
+	if !reflect.DeepEqual(r.lastCall, call) {
+		t.Fatalf("call = %+v, want %+v", r.lastCall, call)
+	}
+	if r.result != want {
+		t.Fatalf("receipt = %+v, want %+v", r.result, want)
+	}
+	r.checked++
 }
 
 func TestSubagentRecoveryAndIsolation(t *testing.T) {
