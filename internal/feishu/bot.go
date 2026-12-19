@@ -36,7 +36,7 @@ type Bot struct {
 func (b *Bot) Wait() { b.tasks.Wait() }
 
 func NewBot(service context.Context, token, encryptKey string, timeout time.Duration, agent *engine.AgentEngine, send Sender) (*Bot, error) {
-	return newBot(service, token, encryptKey, timeout, agent, send, nil)
+	return newBot(service, token, encryptKey, timeout, agent, send, nil, nil)
 }
 
 // NewBotForWorkspaces accepts only chats in the trusted directory mapping.
@@ -44,10 +44,31 @@ func NewBotForWorkspaces(service context.Context, token, encryptKey string, time
 	if len(dirs) == 0 {
 		return nil, errors.New("missing chat workspaces")
 	}
-	return newBot(service, token, encryptKey, timeout, agent, send, maps.Clone(dirs))
+	return newBot(service, token, encryptKey, timeout, agent, send, maps.Clone(dirs), nil)
 }
 
-func newBot(service context.Context, token, encryptKey string, timeout time.Duration, agent *engine.AgentEngine, send Sender, dirs map[string]string) (*Bot, error) {
+// NewApprovalBot routes verified decisions to the manager installed in the
+// workspace registry factory. Ordinary messages retain their session queue.
+func NewApprovalBot(service context.Context, token, encryptKey string, timeout time.Duration, agent *engine.AgentEngine, send Sender, dirs map[string]string, approvals *ApprovalManager) (*Bot, error) {
+	if len(dirs) == 0 || !approvals.valid() {
+		return nil, errors.New("invalid approval configuration")
+	}
+	return newBot(service, token, encryptKey, timeout, agent, send, maps.Clone(dirs), approvals)
+}
+
+func (m *ApprovalManager) route(chat, text string, sender *im.EventSender) bool {
+	fields := strings.Fields(text)
+	if len(fields) == 0 || (fields[0] != "approve" && fields[0] != "reject") {
+		return false
+	}
+	// Even malformed control messages must never become model input.
+	if len(fields) == 2 && sender != nil && sender.SenderType != nil && *sender.SenderType == "user" && sender.SenderId != nil && sender.SenderId.OpenId != nil {
+		m.Resolve(fields[1], chat, *sender.SenderId.OpenId, fields[0] == "approve")
+	}
+	return true
+}
+
+func newBot(service context.Context, token, encryptKey string, timeout time.Duration, agent *engine.AgentEngine, send Sender, dirs map[string]string, approvals *ApprovalManager) (*Bot, error) {
 	if strings.TrimSpace(token) == "" || timeout <= 0 || agent == nil || send == nil || service == nil {
 		return nil, errors.New("invalid Feishu configuration")
 	}
@@ -81,9 +102,15 @@ func newBot(service context.Context, token, encryptKey string, timeout time.Dura
 				return nil
 			}
 		}
+		if approvals != nil && approvals.route(*m.ChatId, content.Text, e.Event.Sender) {
+			return nil
+		}
 		s := sessions.GetOrCreate(*m.ChatId, dir)
 		reporter := &FeishuReporter{chatID: *m.ChatId, send: send, runID: sequence.Add(1)}
 		ctx, cancel := context.WithTimeout(service, timeout)
+		if approvals != nil {
+			ctx = context.WithValue(ctx, approvals, reporter)
+		}
 		run := agent.Enqueue(ctx, s, content.Text, reporter)
 		b.tasks.Go(func() {
 			defer cancel()
@@ -174,7 +201,7 @@ type FeishuReporter struct {
 }
 
 func (r *FeishuReporter) report(ctx context.Context, stage, text string) {
-	if err := r.send(ctx, r.chatID, text); err != nil {
+	if err := r.notify(ctx, text); err != nil {
 		log.Printf("feishu delivery failed stage=%s run=%d error=%T", stage, r.runID, err)
 	}
 }
@@ -190,3 +217,7 @@ func (r *FeishuReporter) OnToolResult(ctx context.Context, name, result string, 
 	r.report(ctx, "result", name+" 成功")
 }
 func (r *FeishuReporter) OnMessage(ctx context.Context, text string) { r.report(ctx, "message", text) }
+
+func (r *FeishuReporter) notify(ctx context.Context, text string) error {
+	return r.send(ctx, r.chatID, text)
+}

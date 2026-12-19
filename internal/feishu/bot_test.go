@@ -433,3 +433,25 @@ func TestTimeoutWhileQueued(t *testing.T) {
 		}
 	})
 }
+
+func decisionEvent(chat, user, command string) string {
+	return strings.Replace(event(chat, command), `"message":`, fmt.Sprintf(`"sender":{"sender_type":"user","sender_id":{"open_id":%q}},"message":`, user), 1)
+}
+
+func invalidDecisions(b *Bot, id string) {
+	command := "approve " + id
+	valid := decisionEvent("a", "owner", command)
+	for _, body := range []string{
+		strings.Replace(valid, "test-token", "wrong", 1),
+		strings.Replace(valid, `"user"`, `"app"`, 1),
+		event("a", command),
+		decisionEvent("a", "", command),
+		decisionEvent("b", "owner", command),
+		decisionEvent("a", "other", command),
+		decisionEvent("a", "owner", "reject"),
+		decisionEvent("a", "owner", "reject unknown"),
+		decisionEvent("a", "owner", command+" extra"),
+	} {
+		post(b, body)
+	}
+}
