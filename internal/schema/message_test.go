@@ -60,3 +60,19 @@ func TestProtocolJSONFields(t *testing.T) {
 		})
 	}
 }
+
+func TestUsageRoundTrip(t *testing.T) {
+	want := Message{Role: RoleAssistant, Content: "checking", ToolCalls: []ToolCall{{ID: "A", Name: "date", Arguments: json.RawMessage("{}")}}, Usage: &Usage{PromptTokens: 12, CompletionTokens: 3}}
+	data, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got Message
+	if err := json.Unmarshal(data, &got); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatal(string(data), got, err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil || fields["usage"] == nil {
+		t.Fatal(string(data), err)
+	}
+}
