@@ -1263,7 +1263,7 @@ func TestCLIPlanMode(t *testing.T) {
 				if !names["get_weather"] || strings.Contains(req.Messages[0].Content, "PLAN.md") != enabled {
 					t.Error(names, req.Messages)
 				}
-				for _, name := range []string{"read_file", "write_file", "edit_file"} {
+				for _, name := range []string{"read_file", "write_file", "edit_file", "spawn_subagent"} {
 					if names[name] != enabled {
 						t.Error(names)
 					}
