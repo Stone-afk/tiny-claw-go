@@ -158,3 +158,42 @@ func TestApprovalLifecycle(t *testing.T) {
 		})
 	}
 }
+
+func TestOpsDecisions(t *testing.T) {
+	m := NewApprovalManager("owner", time.Minute)
+	var prev string
+	for _, allow := range []bool{false, true, true} {
+		r := &FeishuReporter{runID: 1, chatID: "a", send: func(_ context.Context, chat, text string) error {
+			f := strings.Fields(text)
+			id := f[len(f)-1]
+			if id == prev || m.Resolve(prev, chat, "owner", true) || !m.Resolve(id, chat, "owner", allow) || m.Resolve(id, chat, "owner", true) {
+				t.Fatal("not single use")
+			}
+			prev = id
+			return nil
+		}}
+		ok, reason := m.AgentOps(context.WithValue(t.Context(), m, r), schema.ToolCall{ID: "same", Name: "simulate_reload", Arguments: json.RawMessage("{}")})
+		if ok != allow || !allow && reason != "approval rejected" || len(m.pending) != 0 {
+			t.Fatal(ok, reason)
+		}
+	}
+}
+
+func TestOpsPolicyRejectsAmbiguousInput(t *testing.T) {
+	m := NewApprovalManager("owner", time.Minute)
+	r := &FeishuReporter{runID: 1, chatID: "a", send: func(context.Context, string, string) error { t.Fatal("unexpected approval"); return nil }}
+	ctx := context.WithValue(t.Context(), m, r)
+	for _, args := range []string{
+		`{"path":"../nginx.conf","old_text":"locat","new_text":"location"}`,
+		`{"path":"x","path":"nginx.conf","old_text":"locat","new_text":"location"}`,
+		`{"path":"nginx.conf","old_text":"locat","new_text":"location","extra":""}`,
+		`{"path":"nginx.conf","old_text":"locat","new_text":"other"}`,
+		`null`, `{"cmd":"reload"}`, `[]`,
+	} {
+		for _, name := range []string{"edit_file", "simulate_reload", "bash"} {
+			if ok, _ := m.AgentOps(ctx, schema.ToolCall{ID: "item", Name: name, Arguments: []byte(args)}); ok {
+				t.Fatal(name, args)
+			}
+		}
+	}
+}
