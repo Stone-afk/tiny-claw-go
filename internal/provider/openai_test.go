@@ -176,3 +176,40 @@ func TestAssistantToolOnly(t *testing.T) {
 	t.Run("OpenAI", func(t *testing.T) { testOpenAIRoundTrip(t, true) })
 	t.Run("Anthropic", func(t *testing.T) { testAnthropicRoundTrip(t, true) })
 }
+
+func checkUsage(t *testing.T, newProvider func(string) LLMProvider, fixture, input, output string) {
+	for _, tt := range []struct {
+		name    string
+		in, out int64
+		want    *schema.Usage
+	}{
+		{"both", 11, 3, &schema.Usage{PromptTokens: 11, CompletionTokens: 3}},
+		{"input", 7, 0, &schema.Usage{PromptTokens: 7}},
+		{"output", 0, 2, &schema.Usage{CompletionTokens: 2}},
+		{"missing", 0, 0, nil}, {"zero", 0, 0, nil}, {"negative", -1, 5, nil}, {"negative output", 3, -2, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body json.RawMessage
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.Contains(string(body), `"usage"`) {
+					t.Error("invalid request or usage echoed", err)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				usage := ""
+				if tt.name != "missing" {
+					usage = fmt.Sprintf(`,"usage":{%q:%d,%q:%d}`, input, tt.in, output, tt.out)
+				}
+				fmt.Fprintf(w, fixture, usage)
+			}))
+			defer server.Close()
+			msg, err := newProvider(server.URL).Generate(t.Context(), []schema.Message{{Role: schema.RoleAssistant, Content: "old", Usage: &schema.Usage{PromptTokens: 99}}, {Role: schema.RoleUser, Content: "time"}}, nil)
+			if err != nil || msg == nil || msg.Content != "ok" || len(msg.ToolCalls) != 1 || msg.ToolCalls[0].ID != "C" || !reflect.DeepEqual(msg.Usage, tt.want) {
+				t.Fatal(msg, err)
+			}
+		})
+	}
+}
+
+func TestOpenAIUsage(t *testing.T) {
+	checkUsage(t, func(url string) LLMProvider { return NewOpenAIProvider("fake", url, "model") }, `{"choices":[{"message":{"role":"assistant","content":"ok","tool_calls":[{"id":"C","type":"function","function":{"name":"date","arguments":"{}"}}]}}]%s}`, "prompt_tokens", "completion_tokens")
+}

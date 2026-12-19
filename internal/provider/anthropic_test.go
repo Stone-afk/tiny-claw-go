@@ -176,3 +176,7 @@ func TestAnthropicRejectsRedirect(t *testing.T) {
 		t.Error("redirect error must be a redacted request failure")
 	}
 }
+
+func TestAnthropicUsage(t *testing.T) {
+	checkUsage(t, func(url string) LLMProvider { return NewAnthropicProvider("fake", url, "model") }, `{"role":"assistant","content":[{"type":"text","text":"ok"},{"type":"tool_use","id":"C","name":"date","input":{}}]%s}`, "input_tokens", "output_tokens")
+}

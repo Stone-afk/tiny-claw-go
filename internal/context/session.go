@@ -39,6 +39,7 @@ type Session struct {
 	mu        sync.RWMutex
 	UpdatedAt time.Time // Use LastUpdated during concurrent access.
 	history   []schema.Message
+	totals    Totals
 
 	queueMu sync.Mutex
 	queue   list.List
@@ -50,7 +51,34 @@ func (s *Session) LastUpdated() time.Time {
 	return s.UpdatedAt
 }
 
-// Append publishes a batch atomically. Nested tool calls and arguments must
+type Totals struct {
+	schema.Usage
+	CNY      float64
+	Unpriced bool
+}
+
+func (s *Session) RecordUsage(u schema.Usage, cny float64, priced bool) {
+	if !u.Valid() {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.totals.PromptTokens += u.PromptTokens
+	s.totals.CompletionTokens += u.CompletionTokens
+	if priced {
+		s.totals.CNY += cny
+	} else {
+		s.totals.Unpriced = true
+	}
+}
+
+func (s *Session) UsageSnapshot() Totals {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.totals
+}
+
+// Append publishes a batch atomically. Usage, tool calls and arguments must
 // remain read-only after publication, including in working memory snapshots.
 func (s *Session) Append(messages ...schema.Message) {
 	if len(messages) == 0 {
