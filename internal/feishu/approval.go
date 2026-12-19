@@ -3,6 +3,8 @@ package feishu
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -14,11 +16,14 @@ import (
 // ApprovalManager is shared by the callback and the workspace registries.
 // Its address keys the run's reporter so a different manager cannot reuse it.
 type ApprovalManager struct {
-	approver string
-	timeout  time.Duration
-	mu       sync.Mutex
-	pending  map[string]*approval
+	approver    string
+	timeout     time.Duration
+	mu          sync.Mutex
+	pending     map[string]*approval
+	activeCalls map[callKey]bool
 }
+
+type callKey struct{ chat, id string }
 
 type approval struct {
 	run      *FeishuReporter
@@ -28,7 +33,7 @@ type approval struct {
 }
 
 func NewApprovalManager(approver string, timeout time.Duration) *ApprovalManager {
-	return &ApprovalManager{approver: approver, timeout: timeout, pending: make(map[string]*approval)}
+	return &ApprovalManager{approver: approver, timeout: timeout, pending: make(map[string]*approval), activeCalls: make(map[callKey]bool)}
 }
 
 func (m *ApprovalManager) valid() bool {
@@ -53,6 +58,33 @@ func (m *ApprovalManager) Middleware(ctx context.Context, call schema.ToolCall) 
 	default:
 		return false, "write denied"
 	}
+	return m.request(ctx, call, target)
+}
+
+// AgentOps permits only the sample correction and an in-memory reload.
+func (m *ApprovalManager) AgentOps(ctx context.Context, call schema.ToolCall) (bool, string) {
+	if call.Name == "read_file" {
+		return true, ""
+	}
+	var fields map[string]string
+	if !validPayload(call.Arguments) || json.Unmarshal(call.Arguments, &fields) != nil || fields == nil {
+		return false, "invalid arguments"
+	}
+	switch call.Name {
+	case "edit_file":
+		old, newText := fields["old_text"], fields["new_text"]
+		if len(fields) == 3 && fields["path"] == "nginx.conf" && (old == "locat / {" && newText == "location / {" || old == "locat" && newText == "location") {
+			return m.request(ctx, call, fmt.Sprintf("edit_file nginx.conf %q → %q", old, newText))
+		}
+	case "simulate_reload":
+		if len(fields) == 0 {
+			return m.request(ctx, call, "simulate_reload 模拟重载（仅计数）")
+		}
+	}
+	return false, "operation denied"
+}
+
+func (m *ApprovalManager) request(ctx context.Context, call schema.ToolCall, target string) (bool, string) {
 	run, _ := ctx.Value(m).(*FeishuReporter)
 	if !m.valid() || run == nil || run.runID == 0 || strings.TrimSpace(run.chatID) == "" || run.send == nil || strings.TrimSpace(call.ID) == "" {
 		return false, "approval unavailable"
@@ -64,8 +96,14 @@ func (m *ApprovalManager) Middleware(ctx context.Context, call schema.ToolCall) 
 		return false, "approval expired"
 	}
 
+	key := callKey{run.chatID, call.ID}
 	id := rand.Text()
 	m.mu.Lock()
+	if m.activeCalls[key] {
+		m.mu.Unlock()
+		return false, "approval already pending"
+	}
+	m.activeCalls[key] = true
 	for m.pending[id] != nil {
 		id = rand.Text()
 	}
@@ -73,6 +111,7 @@ func (m *ApprovalManager) Middleware(ctx context.Context, call schema.ToolCall) 
 	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
+		delete(m.activeCalls, key)
 		if m.pending[id] == a {
 			delete(m.pending, id)
 		}
