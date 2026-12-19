@@ -1,4 +1,4 @@
-package observability
+package observability_test
 
 import (
 	"context"
@@ -12,6 +12,7 @@ import (
 
 	session "github.com/stone/tiny-claw-go/internal/context"
 	"github.com/stone/tiny-claw-go/internal/engine"
+	"github.com/stone/tiny-claw-go/internal/observability"
 	"github.com/stone/tiny-claw-go/internal/schema"
 	"github.com/stone/tiny-claw-go/internal/tools"
 )
@@ -40,7 +41,8 @@ func (c clockTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 }
 
 func TestCostTrackerTimeQuery(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	type key struct{}
+	ctx, cancel := context.WithTimeout(context.WithValue(t.Context(), key{}, "value"), 5*time.Second)
 	defer cancel()
 	s := &session.Session{WorkDir: t.TempDir()}
 	clock := clockTool{make(chan struct{}), make(chan struct{})}
@@ -49,7 +51,9 @@ func TestCostTrackerTimeQuery(t *testing.T) {
 	n := 0
 	model := script(func(got context.Context, h []schema.Message, d []schema.ToolDefinition) (*schema.Message, error) {
 		n++
-		if got != ctx || len(d) != 1 || d[0].Name != "date" {
+		deadline, ok := got.Deadline()
+		want, _ := ctx.Deadline()
+		if !ok || !deadline.Equal(want) || got.Done() != ctx.Done() || got.Value(key{}) != "value" || len(d) != 1 || d[0].Name != "date" {
 			return nil, errors.New("lost context or tools")
 		}
 		last := h[len(h)-1]
@@ -61,9 +65,9 @@ func TestCostTrackerTimeQuery(t *testing.T) {
 		}
 		return &schema.Message{Role: schema.RoleAssistant, Content: "noon", Usage: schema.NewUsage(180, 10)}, nil
 	})
-	var calls []Call
-	tracker := NewCostTracker(model, "deepseek-flash", s)
-	tracker.Report = func(c Call) { calls = append(calls, c) }
+	var calls []observability.Call
+	tracker := observability.NewCostTracker(model, "deepseek-flash", s)
+	tracker.Report = func(c observability.Call) { calls = append(calls, c) }
 	agent := engine.NewAgentEngine(tracker, r, s.WorkDir, false, false)
 	done := make(chan error, 1)
 	go func() { done <- agent.Handle(ctx, s, "time?", nil) }()
@@ -89,7 +93,7 @@ func TestCostTrackerTimeQuery(t *testing.T) {
 		cost    float64
 	}{{100, 20, 0.000018}, {180, 10, 0.0000285}} {
 		c := calls[i]
-		if c.Status != Priced || c.Latency < 0 || c.PromptTokens != want.in || c.CompletionTokens != want.out || math.Abs(c.CNY-want.cost) > 1e-12 {
+		if c.Status != observability.Priced || c.Latency < 0 || c.PromptTokens != want.in || c.CompletionTokens != want.out || math.Abs(c.CNY-want.cost) > 1e-12 {
 			t.Fatal(c)
 		}
 		t.Log(c)
@@ -111,12 +115,12 @@ func TestCostTrackerOutcomes(t *testing.T) {
 		err    error
 		status string
 	}{
-		{"empty", nil, nil, Missing},
-		{"missing", &schema.Message{}, nil, Missing},
-		{"zero", &schema.Message{Usage: &schema.Usage{}}, nil, Missing},
-		{"invalid", &schema.Message{Usage: &schema.Usage{PromptTokens: 1, CompletionTokens: -1}}, nil, Missing},
-		{"failed", reply, errors.New("private failure"), Failed},
-		{"cancelled", nil, context.Canceled, Failed},
+		{"empty", nil, nil, observability.Missing},
+		{"missing", &schema.Message{}, nil, observability.Missing},
+		{"zero", &schema.Message{Usage: &schema.Usage{}}, nil, observability.Missing},
+		{"invalid", &schema.Message{Usage: &schema.Usage{PromptTokens: 1, CompletionTokens: -1}}, nil, observability.Missing},
+		{"failed", reply, errors.New("private failure"), observability.Failed},
+		{"cancelled", nil, context.Canceled, observability.Failed},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			before := s.UsageSnapshot()
@@ -125,21 +129,21 @@ func TestCostTrackerOutcomes(t *testing.T) {
 			if tt.err == context.Canceled {
 				cancel()
 			}
-			tracker := NewCostTracker(script(func(got context.Context, h []schema.Message, d []schema.ToolDefinition) (*schema.Message, error) {
+			tracker := observability.NewCostTracker(script(func(got context.Context, h []schema.Message, d []schema.ToolDefinition) (*schema.Message, error) {
 				if got != ctx || h != nil || d != nil {
 					t.Fatal("changed arguments")
 				}
 				return tt.msg, tt.err
 			}), "deepseek-flash", s)
 			reports := 0
-			tracker.Report = func(c Call) {
+			tracker.Report = func(c observability.Call) {
 				reports++
 				if c.Status != tt.status || c.Latency < 0 || c.CNY != 0 || strings.Contains(c.String(), "private") {
 					t.Fatal(c)
 				}
 			}
 			got, err := tracker.Generate(ctx, nil, nil)
-			if got != tt.msg || err != tt.err || reports != 1 || s.UsageSnapshot() != before || tracker.MissingUsage() != (tt.status == Missing) {
+			if got != tt.msg || err != tt.err || reports != 1 || s.UsageSnapshot() != before || tracker.MissingUsage() != (tt.status == observability.Missing) {
 				t.Fatal(got, err, reports, s.UsageSnapshot())
 			}
 		})
@@ -147,7 +151,7 @@ func TestCostTrackerOutcomes(t *testing.T) {
 	model := script(func(context.Context, []schema.Message, []schema.ToolDefinition) (*schema.Message, error) {
 		return reply, nil
 	})
-	for _, tracker := range []*CostTracker{NewCostTracker(model, "deepseek-flash", nil), NewCostTracker(model, "deepseek-flash-extra", s), NewCostTracker(model, "deepseek-flash", s)} {
+	for _, tracker := range []*observability.CostTracker{observability.NewCostTracker(model, "deepseek-flash", nil), observability.NewCostTracker(model, "deepseek-flash-extra", s), observability.NewCostTracker(model, "deepseek-flash", s)} {
 		if got, err := tracker.Generate(t.Context(), nil, nil); got != reply || err != nil {
 			t.Fatal(got, err)
 		}
@@ -171,7 +175,7 @@ func TestThinkingSessions(t *testing.T) {
 				}
 				return &schema.Message{Role: schema.RoleAssistant, Content: "ok", Usage: schema.NewUsage(input, 1)}, nil
 			})
-			agent := engine.NewAgentEngine(NewCostTracker(model, "deepseek-flash", s), tools.NewRegistry(), s.WorkDir, true, false)
+			agent := engine.NewAgentEngine(observability.NewCostTracker(model, "deepseek-flash", s), tools.NewRegistry(), s.WorkDir, true, false)
 			if err := agent.Handle(t.Context(), s, "check", nil); err != nil {
 				t.Error(err)
 			}

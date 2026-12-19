@@ -7,6 +7,7 @@ import (
 	"log"
 	"strings"
 
+	"github.com/stone/tiny-claw-go/internal/observability"
 	"github.com/stone/tiny-claw-go/internal/schema"
 )
 
@@ -60,6 +61,19 @@ func (r *registry) GetAvailableTools() []schema.ToolDefinition {
 func (r *registry) Execute(ctx context.Context, call schema.ToolCall) schema.ToolResult {
 	result := schema.ToolResult{ToolCallID: call.ID, IsError: true, Output: "unknown tool"}
 	tool, ok := r.tools[call.Name]
+	status := "error"
+	var span *observability.Span
+	if observability.CurrentSpan(ctx) != nil {
+		ctx, span = observability.StartSpan(ctx, "Tool.Execute")
+		defer func() { span.EndSpan(status) }()
+		name := "unknown"
+		if ok {
+			name = call.Name
+		}
+		span.AddAttribute("tool_name", name)
+		span.AddAttribute("call_id", observability.IDTag(call.ID))
+		span.AddAttribute("args_summary", map[string]int{"bytes": len(call.Arguments)})
+	}
 	if !ok {
 		return result
 	}
@@ -69,6 +83,10 @@ func (r *registry) Execute(ctx context.Context, call schema.ToolCall) schema.Too
 			snapshot := call
 			snapshot.Arguments = bytes.Clone(call.Arguments)
 			if allowed, reason := check(ctx, snapshot); !allowed {
+				status = "intercepted"
+				if span != nil {
+					span.AddAttribute("intercepted", true)
+				}
 				if strings.TrimSpace(reason) == "" {
 					reason = "tool denied"
 				}
@@ -78,10 +96,15 @@ func (r *registry) Execute(ctx context.Context, call schema.ToolCall) schema.Too
 		}
 	}
 	if err := ctx.Err(); err != nil {
+		status = "cancelled"
 		result.Output = err.Error()
 		return result
 	}
 	out, err := tool.Execute(ctx, call.Arguments)
+	status = observability.Status(err)
+	if ctx.Err() != nil {
+		status = "cancelled"
+	}
 	if err != nil {
 		result.Output = "tool execution failed"
 		switch call.Name {
