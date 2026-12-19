@@ -139,7 +139,12 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 			if thought != "" {
 				limit--
 			}
-			history := append([]schema.Message{system}, s.GetWorkingMemory(limit)...)
+			memory, truncated := s.WorkingWindow(limit)
+			history := []schema.Message{system}
+			if truncated && len(memory) > 0 && memory[0].Role == schema.RoleAssistant {
+				history = append(history, schema.Message{Role: schema.RoleUser, Content: "[Earlier context omitted]"})
+			}
+			history = append(history, memory...)
 			if thought != "" {
 				history = append(history, schema.Message{Role: schema.RoleAssistant, Content: thought})
 			}

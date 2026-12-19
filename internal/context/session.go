@@ -91,6 +91,12 @@ func (s *Session) Append(messages ...schema.Message) {
 }
 
 func (s *Session) GetWorkingMemory(limit int) []schema.Message {
+	memory, _ := s.WorkingWindow(limit)
+	return memory
+}
+
+// WorkingWindow reports whether the request lost earlier history.
+func (s *Session) WorkingWindow(limit int) ([]schema.Message, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	h := s.history
@@ -100,7 +106,7 @@ func (s *Session) GetWorkingMemory(limit int) []schema.Message {
 			h = h[1:]
 		}
 	}
-	return slices.Clone(h)
+	return slices.Clone(h), len(h) < len(s.history)
 }
 
 // Enqueue reserves a FIFO position before the caller starts a worker.
