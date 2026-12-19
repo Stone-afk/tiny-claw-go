@@ -55,6 +55,9 @@ func TestCLIInputs(t *testing.T) {
 			} else if stdout.String() != want {
 				t.Fatalf("stdout=%q want=%q", stdout.String(), want)
 			}
+			if len(tt.args) > 0 && (strings.Count(stderr.String(), "status=缺用量") != 4 || strings.Count(stderr.String(), "会话合计") != 1) {
+				t.Fatal(stderr.String())
+			}
 			for _, marker := range []string{"stage=Thinking", "stage=Action", "正在规划"} {
 				if strings.Count(stderr.String(), marker) != 2 {
 					t.Fatalf("marker=%q stderr=%q", marker, stderr.String())
@@ -1300,6 +1303,39 @@ func TestCLIPlanMode(t *testing.T) {
 				if got, err := os.ReadFile("workspace/" + name); err != nil || string(got) != bodies[i] {
 					t.Fatal(name, string(got), err)
 				}
+			}
+		})
+	}
+}
+
+func TestCLIUsage(t *testing.T) {
+	binary := buildTestCLI(t)
+	for _, tt := range []struct {
+		name, model, second, status, total string
+		fail                               bool
+	}{
+		{"known", "deepseek-flash", `,"usage":{"prompt_tokens":180,"completion_tokens":10}`, "已估价", "input=280 output=30 CNY=0.0000465", false},
+		{"unknown", "custom", "", "缺报价", "input=100 output=20 CNY=缺报价", false},
+		{"missing", "deepseek-flash", "", "缺用量", "input=100 output=20 CNY=0.0000180", false},
+		{"failure", "deepseek-flash", "", "请求失败", "input=100 output=20 CNY=0.0000180", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			n := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n++
+				w.Header().Set("Content-Type", "application/json")
+				if n == 1 {
+					fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"A","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"hidden-city\"}"}}]}}],"usage":{"prompt_tokens":100,"completion_tokens":20}}`)
+				} else if tt.fail {
+					http.Error(w, "hidden-failure", 400)
+				} else {
+					fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","content":"answer"}}]%s}`, tt.second)
+				}
+			}))
+			defer server.Close()
+			out, logs, err := runTestCLI(t, binary, "LLM_API_KEY: hidden-key", []string{"LLM_PROTOCOL=openai", "LLM_BASE_URL=" + server.URL, "LLM_MODEL=" + tt.model}, "hidden-prompt")
+			if (err != nil) != tt.fail || (!tt.fail && out != "tiny-claw-go 启动\nanswer\n") || strings.Contains(logs, "hidden-") || strings.Count(logs, "latency=") != 2 || strings.Count(logs, "会话合计") != 1 || !strings.Contains(logs, tt.status) || !strings.Contains(logs, "会话合计 "+tt.total) {
+				t.Fatal(out, logs, err)
 			}
 		})
 	}

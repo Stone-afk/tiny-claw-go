@@ -87,3 +87,30 @@ func TestWorkingMemoryBoundary(t *testing.T) {
 		t.Fatal("all orphans")
 	}
 }
+
+func TestConcurrentUsageSnapshots(t *testing.T) {
+	var m SessionManager
+	var wg sync.WaitGroup
+	for _, id := range []string{"a", "b"} {
+		s := m.GetOrCreate(id, "")
+		for range 8 {
+			wg.Go(func() {
+				for range 100 {
+					s.RecordUsage(schema.Usage{PromptTokens: 1, CompletionTokens: 3}, 0.25, true)
+					got := s.UsageSnapshot()
+					if got.CompletionTokens != 3*got.PromptTokens || got.CNY != float64(got.PromptTokens)/4 {
+						t.Errorf("inconsistent snapshot %+v", got)
+						return
+					}
+					got.PromptTokens = 0
+				}
+			})
+		}
+	}
+	wg.Wait()
+	for _, id := range []string{"a", "b"} {
+		if got := m.GetOrCreate(id, "").UsageSnapshot(); got.PromptTokens != 800 || got.CompletionTokens != 2400 || got.CNY != 200 {
+			t.Fatal(got)
+		}
+	}
+}

@@ -16,6 +16,24 @@ type Message struct {
 	Content    string     `json:"content"`
 	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string     `json:"tool_call_id,omitempty"`
+	Usage      *Usage     `json:"usage,omitempty"`
+}
+
+type Usage struct {
+	PromptTokens     int64 `json:"prompt_tokens"`
+	CompletionTokens int64 `json:"completion_tokens"`
+}
+
+func (u *Usage) Valid() bool {
+	return u != nil && u.PromptTokens >= 0 && u.CompletionTokens >= 0 && (u.PromptTokens > 0 || u.CompletionTokens > 0)
+}
+
+func NewUsage(input, output int64) *Usage {
+	u := &Usage{PromptTokens: input, CompletionTokens: output}
+	if !u.Valid() {
+		return nil
+	}
+	return u
 }
 
 type ToolCall struct {

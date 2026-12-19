@@ -100,5 +100,6 @@ func (p *AnthropicProvider) Generate(ctx context.Context, history []schema.Messa
 	if reply.Content == "" && len(reply.ToolCalls) == 0 {
 		return nil, fmt.Errorf("Anthropic: empty response")
 	}
+	reply.Usage = schema.NewUsage(response.Usage.InputTokens, response.Usage.OutputTokens)
 	return reply, nil
 }
