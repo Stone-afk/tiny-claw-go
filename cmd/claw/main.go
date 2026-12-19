@@ -16,6 +16,7 @@ import (
 
 	session "github.com/stone/tiny-claw-go/internal/context"
 	"github.com/stone/tiny-claw-go/internal/engine"
+	"github.com/stone/tiny-claw-go/internal/observability"
 	"github.com/stone/tiny-claw-go/internal/provider"
 	"github.com/stone/tiny-claw-go/internal/schema"
 	"github.com/stone/tiny-claw-go/internal/tools"
@@ -250,7 +251,7 @@ func run(ctx context.Context, args []string) (err error) {
 			return runLocal(ctx, demoFiles(), versionOnly, os.Stdout)
 		}
 		return withDemo(demoFiles(), func(dir string, r tools.Registry) error {
-			return runTerminal(ctx, engine.NewAgentEngine(&mockProvider{}, r, dir, true, false), "一次读取 a.txt、b.txt、c.txt 并按序返回内容")
+			return runTerminal(ctx, terminalSession(dir), engine.NewAgentEngine(&mockProvider{}, r, dir, true, false), "一次读取 a.txt、b.txt、c.txt 并按序返回内容")
 		})
 	}
 	_, err = os.Getwd()
@@ -276,6 +277,9 @@ func run(ctx context.Context, args []string) (err error) {
 		}
 	}
 	const dir = "./workspace"
+	s := terminalSession(dir)
+	tracker := observability.NewCostTracker(model, config.model, s)
+	defer reportTotals(s, tracker)
 	planMode := config.protocol != "" && os.Getenv("CLAW_PLAN_MODE") == "1"
 	if planMode {
 		if mkdirErr := os.Mkdir(dir, 0700); mkdirErr != nil && !os.IsExist(mkdirErr) {
@@ -284,12 +288,12 @@ func run(ctx context.Context, args []string) (err error) {
 		if info, statErr := os.Lstat(dir); statErr != nil || !info.IsDir() {
 			return errors.New("invalid workspace")
 		}
-		return withPlanEngine(dir, model, registry, func(agent *engine.AgentEngine) error {
-			return runTerminal(ctx, agent, input)
+		return withPlanEngine(dir, tracker, registry, func(agent *engine.AgentEngine) error {
+			return runTerminal(ctx, s, agent, input)
 		})
 
 	}
-	return runTerminal(ctx, engine.NewAgentEngine(model, registry, dir, config.protocol == "", planMode), input)
+	return runTerminal(ctx, s, engine.NewAgentEngine(tracker, registry, dir, config.protocol == "", planMode), input)
 }
 
 // withPlanEngine owns both registries' file handles for this terminal run.

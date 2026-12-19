@@ -87,5 +87,6 @@ func (p *OpenAIProvider) Generate(ctx context.Context, history []schema.Message,
 	if reply.Content == "" && len(reply.ToolCalls) == 0 {
 		return nil, fmt.Errorf("OpenAI: empty response")
 	}
+	reply.Usage = schema.NewUsage(response.Usage.PromptTokens, response.Usage.CompletionTokens)
 	return reply, nil
 }
