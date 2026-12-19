@@ -14,6 +14,8 @@ type terminalReporter struct {
 	err              error
 }
 
+func (r *terminalReporter) Err() error { return r.err }
+
 func (r *terminalReporter) OnThinking(context.Context) { fmt.Fprintln(r.diagnostics, "正在规划") }
 func (r *terminalReporter) OnToolCall(_ context.Context, name, args string) {
 	fmt.Fprintf(r.diagnostics, "开始 %q\n", name)
@@ -23,7 +25,11 @@ func (r *terminalReporter) OnToolResult(_ context.Context, name, result string, 
 }
 func (r *terminalReporter) OnMessage(_ context.Context, text string) {
 	if r.err == nil {
-		_, r.err = fmt.Fprintln(r.out, text)
+		var n int
+		n, r.err = fmt.Fprintln(r.out, text)
+		if r.err == nil && n != len(text)+1 {
+			r.err = io.ErrShortWrite
+		}
 	}
 }
 

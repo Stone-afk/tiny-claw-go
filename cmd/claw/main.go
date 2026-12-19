@@ -27,6 +27,8 @@ type dependencies struct {
 }
 
 func main() {
+	// Let the reporter receive EPIPE and finish the trace when stdout closes.
+	signal.Ignore(syscall.SIGPIPE)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err := run(os.Args[1:], dependencies{
 		ctx: ctx, out: os.Stdout, diagnostics: os.Stderr,
@@ -64,6 +66,9 @@ func run(args []string, d dependencies) (err error) {
 	if err != nil {
 		return err
 	}
+	if err := observability.CheckWorkspace(dir); err != nil {
+		return err
+	}
 	var sessions session.SessionManager
 	s := sessions.GetOrCreate(*id, dir)
 	tracker := observability.NewCostTracker(newModel(), name, s)
@@ -92,8 +97,9 @@ func run(args []string, d dependencies) (err error) {
 		registry.Register(tool)
 	}
 	agent := engine.NewAgentEngine(tracker, registry, dir, false, true)
+	agent.RequireTrace = true
 	reporter := &terminalReporter{out: d.out, diagnostics: d.diagnostics}
 	err = agent.Handle(d.ctx, s, *prompt, reporter)
 	reportTotals(d.diagnostics, s, tracker)
-	return errors.Join(err, reporter.err)
+	return err
 }
