@@ -485,3 +485,4 @@ func TestPlanModeThinkingSummary(t *testing.T) {
 		t.Fatal(got, reporter.events)
 	}
 }
+func (registryStub) Use(tools.MiddlewareFunc) {}

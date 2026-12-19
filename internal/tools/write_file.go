@@ -140,7 +140,7 @@ func (t *WriteFileTool) Execute(ctx context.Context, raw json.RawMessage) (strin
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	args := stringFields(raw, "path", "content")
+	args := writeFields(raw)
 	path := args["path"]
 	if _, ok := writablePath(t.root, path, true); !ok {
 		return "", errors.New("invalid write request")
@@ -164,4 +164,14 @@ func (t *WriteFileTool) Execute(ctx context.Context, raw json.RawMessage) (strin
 		return "", errors.New("cannot write file")
 	}
 	return path, nil
+}
+
+// WriteFilePath returns the exact target, or "" for malformed arguments.
+// Use the same strict decoder as Execute, without normalizing aliases.
+func WriteFilePath(raw json.RawMessage) string {
+	return writeFields(raw)["path"]
+}
+
+func writeFields(raw json.RawMessage) map[string]string {
+	return stringFields(raw, "path", "content")
 }

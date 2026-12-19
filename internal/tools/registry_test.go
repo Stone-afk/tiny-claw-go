@@ -118,3 +118,48 @@ func TestRegistryPrivateError(t *testing.T) {
 		})
 	}
 }
+
+func (stubRegistry) Use(MiddlewareFunc) {}
+
+func TestMiddlewareOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool, order, output string
+		calls                     int
+	}{
+		{"unknown", "missing", "", "unknown tool", 0}, {"bare", "probe", "", "ok", 1},
+		{"pass", "probe", "abc", "ok", 1}, {"deny", "probe", "ab", "denied", 0},
+		{"empty", "probe", "a", "tool denied", 0}, {"cancel", "probe", "abc", "context canceled", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r := NewRegistry()
+			p := &probe{name: "probe", value: "ok"}
+			r.Register(p)
+			order := ""
+			if tc.name != "bare" {
+				for _, step := range []string{"a", "b", "c"} {
+					r.Use(func(_ context.Context, c schema.ToolCall) (bool, string) {
+						order += step
+						if string(c.Arguments) != "123" {
+							t.Fatal("mutated arguments")
+						}
+						c.Arguments[0] = '4'
+						if tc.name == "empty" {
+							return false, ""
+						}
+						if tc.name == "cancel" && step == "c" {
+							cancel()
+						}
+						return !(tc.name == "deny" && step == "b"), "denied"
+					})
+				}
+			}
+			call := schema.ToolCall{ID: "id", Name: tc.tool, Arguments: json.RawMessage("123")}
+			got := r.Execute(ctx, call)
+			if order != tc.order || got.ToolCallID != "id" || got.Output != tc.output || got.IsError != (tc.calls == 0) || p.calls != tc.calls || string(call.Arguments) != "123" || p.calls > 0 && p.args != "123" {
+				t.Fatal(order, got, p)
+			}
+		})
+	}
+}
