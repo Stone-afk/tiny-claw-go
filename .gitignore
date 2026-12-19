@@ -33,3 +33,6 @@ config.local.yaml
 # Editor/IDE
 # .idea/
 # .vscode/
+./.agents
+./.specify
+./specs
