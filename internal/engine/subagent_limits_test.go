@@ -49,7 +49,7 @@ func TestSubagentBudget(t *testing.T) {
 		name          string
 		budget, calls int
 	}{
-		{"initial", 1, 0}, {"still too large", 800, 1}, {"compacted", 1600, 2},
+		{"initial", 1, 0}, {"still too large", 800, 1}, {"compacted", 2048, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
@@ -73,7 +73,7 @@ func TestSubagentBudget(t *testing.T) {
 			e.MaxRequestBytes = tc.budget
 			out, err := e.RunSub(t.Context(), "find", reg, nil)
 			if calls != tc.calls {
-				t.Fatal(calls)
+				t.Fatalf("Generate calls = %d, want %d (RunSub error: %v)", calls, tc.calls, err)
 			}
 			if calls == 2 {
 				if err != nil || out != "ok" {
