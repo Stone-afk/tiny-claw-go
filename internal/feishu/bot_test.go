@@ -25,6 +25,7 @@ import (
 	"time"
 
 	larkevent "github.com/larksuite/oapi-sdk-go/v3/event"
+	session "github.com/stone/tiny-claw-go/internal/context"
 	"github.com/stone/tiny-claw-go/internal/engine"
 	"github.com/stone/tiny-claw-go/internal/schema"
 	"github.com/stone/tiny-claw-go/internal/tools"
@@ -453,5 +454,30 @@ func invalidDecisions(b *Bot, id string) {
 		decisionEvent("a", "owner", command+" extra"),
 	} {
 		post(b, body)
+	}
+}
+
+func TestSessionFactory(t *testing.T) {
+	dir := t.TempDir()
+	var bound *session.Session
+	factory := func(s *session.Session) *engine.AgentEngine {
+		bound = s
+		return engine.NewAgentEngine(modelFunc(func(ctx context.Context, h []schema.Message) (*schema.Message, error) {
+			if h[1].Content != "分析\"502\"" {
+				t.Error(h)
+			}
+			return &schema.Message{Role: schema.RoleAssistant, Content: "ok"}, nil
+		}), tools.NewRegistry(), dir, false, false)
+	}
+	b, err := NewAgentOpsBot(t.Context(), "test-token", "", time.Minute, factory, func(context.Context, string, string) error { return nil }, map[string]string{"a": dir}, NewApprovalManager("owner", time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{event("a", "missing"), decisionEvent("x", "user", "unknown"), decisionEvent("a", "owner", "approve bad extra"), decisionEvent("a", "user", "REJECT bad"), decisionEvent("a", "user", "分析\"502\"")} {
+		post(b, body)
+	}
+	b.Wait()
+	if bound == nil || bound.ID != "a" || bound.WorkDir != dir || len(bound.GetWorkingMemory(20)) != 2 {
+		t.Fatal("incorrect session routing")
 	}
 }

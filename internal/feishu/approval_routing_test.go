@@ -126,3 +126,54 @@ func TestApprovalRouting(t *testing.T) {
 		}
 	})
 }
+
+func TestOpsCleanup(t *testing.T) {
+	for _, mode := range []string{"cancel", "expire", "send failure", "race"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := NewApprovalManager("owner", time.Minute)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				call := schema.ToolCall{ID: "same", Name: "simulate_reload", Arguments: []byte("{}")}
+				var id string
+				var won atomic.Int32
+				var approved atomic.Bool
+				r := &FeishuReporter{runID: 1, chatID: "a", send: func(_ context.Context, chat, text string) error {
+					f := strings.Fields(text)
+					id = f[len(f)-1]
+					if m.Resolve(id, "b", "owner", true) || m.Resolve(id, chat, "wrong", true) {
+						t.Error("foreign decision")
+					}
+					if ok, reason := m.AgentOps(ctx, call); ok || reason != "approval already pending" {
+						t.Error(reason)
+					}
+					switch mode {
+					case "cancel":
+						cancel()
+					case "send failure":
+						if !m.Resolve(id, chat, "owner", true) {
+							t.Error("early reply")
+						}
+						return context.Canceled
+					case "race":
+						for _, decision := range []bool{true, false} {
+							go func() {
+								if m.Resolve(id, chat, "owner", decision) {
+									won.Add(1)
+									approved.Store(decision)
+								}
+							}()
+						}
+						synctest.Wait()
+					}
+					return nil
+				}}
+				ctx = context.WithValue(ctx, m, r)
+				ok, reason := m.AgentOps(ctx, call)
+				if id == "" || ok != approved.Load() || !ok && reason == "" || mode == "race" && won.Load() != 1 || m.Resolve(id, "a", "owner", true) || len(m.pending)+len(m.activeCalls) != 0 {
+					t.Fatal(ok, reason)
+				}
+			})
+		})
+	}
+}
