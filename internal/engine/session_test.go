@@ -131,3 +131,26 @@ func TestWorkspaceMismatch(t *testing.T) {
 		t.Fatal("accepted mismatched registry")
 	}
 }
+
+func TestWindowStartsWithAssistant(t *testing.T) {
+	dir := t.TempDir()
+	s := fresh(dir)
+	s.Append(user("old"), schema.Message{Role: schema.RoleAssistant, ToolCalls: []schema.ToolCall{{ID: "pair", Name: "read_file"}}}, schema.Message{Role: schema.RoleUser, ToolCallID: "pair", Content: "result"})
+	for range 17 {
+		s.Append(user("next"))
+	}
+	before := s.GetWorkingMemory(0)
+	model := providerFunc(func(h []schema.Message, _ []schema.ToolDefinition) (*schema.Message, error) {
+		if h[1].Role != schema.RoleUser || h[1].ToolCallID != "" || len(h[2].ToolCalls) != 1 || h[2].ToolCalls[0].ID != h[3].ToolCallID || session.EstimateBytes(h) > 3000 {
+			t.Fatal("invalid window", h)
+		}
+		reply := assistant("done")
+		return &reply, nil
+	})
+	if err := NewAgentEngine(model, tools.NewRegistry(), dir, false, false).Handle(t.Context(), s, "task", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before, s.GetWorkingMemory(0)[:len(before)]) {
+		t.Fatal("history changed")
+	}
+}

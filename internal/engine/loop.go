@@ -28,6 +28,7 @@ type AgentEngine struct {
 	defaultDir      string
 	EnableThinking  bool
 	PlanMode        bool
+	RequireTrace    bool // Propagate export failures for callers that require a durable trace.
 	MaxRequestBytes int
 	MaxTurns        int // Nonpositive values allow one final answer after maxToolCalls single calls.
 }
@@ -75,7 +76,11 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 	defer func() {
 		run.EndSpan(observability.Status(err))
 		if exportErr := observability.ExportTraceToFile(s.WorkDir, run); exportErr != nil {
-			logger.Printf("trace export failed: %v", exportErr)
+			if e.RequireTrace {
+				err = errors.Join(err, fmt.Errorf("trace export failed: %w", exportErr))
+			} else {
+				logger.Printf("trace export failed: %v", exportErr)
+			}
 		}
 	}()
 	if err := ctx.Err(); err != nil {
@@ -139,7 +144,12 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 			if thought != "" {
 				limit--
 			}
-			history := append([]schema.Message{system}, s.GetWorkingMemory(limit)...)
+			memory, truncated := s.WorkingWindow(limit)
+			history := []schema.Message{system}
+			if truncated && len(memory) > 0 && memory[0].Role == schema.RoleAssistant {
+				history = append(history, schema.Message{Role: schema.RoleUser, Content: "[Earlier context omitted]"})
+			}
+			history = append(history, memory...)
 			if thought != "" {
 				history = append(history, schema.Message{Role: schema.RoleAssistant, Content: thought})
 			}
@@ -163,6 +173,11 @@ func (e *AgentEngine) Run(ctx context.Context, s *session.Session, reporter Repo
 		}
 		if reporter != nil && reply.Content != "" {
 			reporter.OnMessage(ctx, reply.Content)
+			if output, ok := reporter.(interface{ Err() error }); ok {
+				if err := output.Err(); err != nil {
+					return false, err
+				}
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return false, err

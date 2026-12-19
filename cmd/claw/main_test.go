@@ -17,58 +17,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stone/tiny-claw-go/internal/engine"
 	"github.com/stone/tiny-claw-go/internal/schema"
 	"github.com/stone/tiny-claw-go/internal/tools"
 )
-
-func TestCLIInputs(t *testing.T) {
-	for _, tt := range []struct {
-		name string
-		args []string
-		want string
-	}{
-		{"default", nil, ""},
-		{"spaces", []string{"", ""}, " "}, {"path", []string{"hello.txt"}, "hello.txt"},
-		{"multiple", []string{"你好", "tiny-claw-go"}, "你好 tiny-claw-go"},
-		{"empty", []string{""}, ""},
-		{"quotes", []string{`a "quote"`, "line\nbreak"}, "a \"quote\" line\nbreak"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			cmd := exec.Command("go", append([]string{"run", "."}, tt.args...)...)
-			cmd.Env = cliTestEnv()
-			var stdout, stderr bytes.Buffer
-			cmd.Stdout = &stdout
-			cmd.Stderr = &stderr
-			if err := cmd.Run(); err != nil {
-				t.Fatalf("run: %v\n%s", err, stderr.String())
-			}
-			want := "tiny-claw-go 启动\n"
-			if tt.want != "" {
-				want += tt.want + "\n"
-			}
-			markerCall, count := `开始 "echo"`, 1
-			if tt.args == nil {
-				markerCall, count = `开始 "read_file"`, 3
-				if !demoOutput.MatchString(stdout.String()) {
-					t.Fatal("missing demo result")
-				}
-			} else if stdout.String() != want {
-				t.Fatalf("stdout=%q want=%q", stdout.String(), want)
-			}
-			if len(tt.args) > 0 && (strings.Count(stderr.String(), "status=缺用量") != 4 || strings.Count(stderr.String(), "会话合计") != 1) {
-				t.Fatal(stderr.String())
-			}
-			for _, marker := range []string{"stage=Thinking", "stage=Action", "正在规划"} {
-				if strings.Count(stderr.String(), marker) != 2 {
-					t.Fatalf("marker=%q stderr=%q", marker, stderr.String())
-				}
-			}
-			if strings.Count(stderr.String(), markerCall) != count || !strings.Contains(stderr.String(), "tool_seq=1 is_error=false") || !strings.Contains(stderr.String(), "round=2") || !strings.Contains(stderr.String(), "task complete") {
-				t.Fatalf("stderr=%q", stderr.String())
-			}
-		})
-	}
-}
 
 func TestMockUsesObservation(t *testing.T) {
 	model := mockProvider{}
@@ -154,181 +106,15 @@ func buildTestCLI(t *testing.T) string {
 	return binary
 }
 
-func runTestCLI(t *testing.T, binary, config string, settings []string, args ...string) (string, string, error) {
+func runTestCLI(t *testing.T, binary string, settings []string, args ...string) (string, string, error) {
 	t.Helper()
 	cmd := exec.Command(binary, args...)
 	cmd.Dir = t.TempDir()
-	if config != "" {
-		if err := os.WriteFile(filepath.Join(cmd.Dir, "config.local.yaml"), []byte(config), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
 	cmd.Env = append(cliTestEnv(), settings...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
 	return stdout.String(), stderr.String(), err
-}
-
-func TestCLIConfiguration(t *testing.T) {
-	binary := buildTestCLI(t)
-	requests := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests++; http.Error(w, "unexpected", 400) }))
-	defer server.Close()
-	for _, tt := range []struct{ protocol, config, want string }{
-		{"", "LLM_API_KEY: fake-key", ""}, {"", "LLM_API_KEY: [fake-key", ""},
-		{"unknown", "", "LLM_PROTOCOL"},
-		{"openai", "", "config.local.yaml"},
-		{"anthropic", "LLM_API_KEY: '  '", "LLM_API_KEY"},
-		{"openai", "LLM_API_KEY: [fake-key", "config.local.yaml"},
-	} {
-		t.Run(tt.protocol+tt.want, func(t *testing.T) {
-			out, logs, err := runTestCLI(t, binary, tt.config, []string{"LLM_PROTOCOL=" + tt.protocol, "LLM_API_KEY=fake-key", "LLM_BASE_URL=" + server.URL})
-			if strings.Contains(out+logs, "fake-key") {
-				t.Fatal("credential leaked")
-			}
-			if tt.want == "" {
-				if err != nil || !demoOutput.MatchString(out) || strings.Count(logs, "stage=Thinking") != 2 {
-					t.Fatalf("offline result err=%v", err)
-				}
-			} else if err == nil || !strings.Contains(logs, tt.want) {
-				t.Fatalf("expected configuration error for %s, err=%v", tt.want, err)
-			}
-		})
-	}
-	if requests != 0 {
-		t.Fatalf("configuration sent %d requests", requests)
-	}
-}
-
-func TestCLIWeatherProtocols(t *testing.T) {
-	binary := buildTestCLI(t)
-	for _, protocol := range []string{"openai", "anthropic"} {
-		for _, tt := range []struct {
-			name, tool, arguments, prompt string
-			args                          []string
-			invalid                       bool
-		}{
-			{"default", "get_weather", `{"city":"北京"}`, "北京", nil, false},
-			{"custom", "get_weather", `{"city":"北京"}`, "custom prompt", []string{"custom", "prompt"}, false},
-			{"missing city", "get_weather", `{}`, "北京", nil, true},
-			{"blank city", "get_weather", `{"city":" "}`, "北京", nil, true},
-			{"wrong city type", "get_weather", `{"city":42}`, "北京", nil, true},
-			{"unknown tool", "other", `{"city":"北京"}`, "北京", nil, true},
-		} {
-			t.Run(protocol+"/"+tt.name, func(t *testing.T) {
-				requests := 0
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					requests++
-					path := "/override/chat/completions"
-					if protocol == "anthropic" {
-						path = "/override/v1/messages"
-					}
-					if r.URL.Path != path {
-						t.Errorf("path=%s", r.URL.Path)
-					}
-					var body map[string]any
-					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-						t.Error(err)
-						return
-					}
-					if body["model"] != "custom-model" {
-						t.Error("model override lost")
-					}
-					tools, ok := body["tools"].([]any)
-					if !ok || len(tools) != 1 {
-						t.Error("expected one tool")
-						return
-					}
-					tool := tools[0].(map[string]any)
-					schemaKey := "input_schema"
-					if protocol == "openai" {
-						tool = tool["function"].(map[string]any)
-						schemaKey = "parameters"
-					}
-					definition := tool[schemaKey].(map[string]any)
-					required, _ := json.Marshal(definition["required"])
-					if tool["name"] != "get_weather" || string(required) != `["city"]` {
-						t.Error("weather declaration missing")
-					}
-					messages := body["messages"].([]any)
-					w.Header().Set("Content-Type", "application/json")
-					if requests == 1 {
-						encoded, _ := json.Marshal(messages)
-						if !strings.Contains(string(encoded), tt.prompt) {
-							t.Error("prompt missing")
-						}
-						if tt.name == "default" && !strings.Contains(string(encoded), "跑步") {
-							t.Error("default running question missing")
-						}
-						if protocol == "openai" {
-							fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"weather-1","type":"function","function":{"name":%q,"arguments":%q}}]}}]}`, tt.tool, tt.arguments)
-						} else {
-							fmt.Fprintf(w, `{"role":"assistant","content":[{"type":"tool_use","id":"weather-1","name":%q,"input":%s}]}`, tt.tool, tt.arguments)
-						}
-						return
-					}
-					last := messages[len(messages)-1].(map[string]any)
-					var id, observation string
-					if protocol == "openai" {
-						id, _ = last["tool_call_id"].(string)
-						observation, _ = last["content"].(string)
-					} else {
-						block := last["content"].([]any)[0].(map[string]any)
-						id, _ = block["tool_use_id"].(string)
-						observation, _ = block["content"].([]any)[0].(map[string]any)["text"].(string)
-					}
-					if id != "weather-1" || observation == "" {
-						t.Error("missing correlated observation")
-					}
-					if tt.invalid {
-						if strings.Contains(observation, "25°C") {
-							t.Error("invalid city returned weather")
-						}
-					} else if !strings.Contains(observation, "模拟") || !strings.Contains(observation, "晴") || !strings.Contains(observation, "25°C") {
-						t.Error("simulated weather missing")
-					}
-					if protocol == "openai" {
-						fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"weather answer"}}]}`)
-					} else {
-						fmt.Fprint(w, `{"role":"assistant","content":[{"type":"text","text":"weather answer"}]}`)
-					}
-				}))
-				defer server.Close()
-				out, logs, err := runTestCLI(t, binary, "LLM_API_KEY: fake-key", []string{"LLM_PROTOCOL=" + protocol, "LLM_BASE_URL=" + server.URL + "/override", "LLM_MODEL=custom-model"}, tt.args...)
-				actions, thinking, executions := strings.Count(logs, "stage=Action"), strings.Count(logs, "stage=Thinking"), strings.Count(logs, `tool_seq=1`)
-				if strings.Contains(out+logs, "fake-key") {
-					t.Fatal("credential leaked")
-				}
-				if err != nil || out != "tiny-claw-go 启动\nweather answer\n" || requests != 2 || actions != 2 || thinking != 0 || executions != 1 || !strings.Contains(logs, fmt.Sprintf("is_error=%t", tt.invalid)) {
-					t.Fatalf("err=%v requests=%d Action=%d Thinking=%d tools=%d", err, requests, actions, thinking, executions)
-				}
-				t.Logf("protocol=%s case=%s Action=%d Thinking=%d tools=%d exit=0", protocol, tt.name, actions, thinking, executions)
-			})
-		}
-	}
-}
-
-func TestLLMDefaults(t *testing.T) {
-	for _, key := range []string{"LLM_BASE_URL", "LLM_MODEL"} {
-		t.Setenv(key, "")
-	}
-	t.Chdir(t.TempDir())
-	t.Setenv("LLM_API_KEY", "ignored-env-value")
-	if err := os.WriteFile("config.local.yaml", []byte("LLM_API_KEY: 'fake-key' # local"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	for _, protocol := range []string{"openai", "anthropic"} {
-		t.Setenv("LLM_PROTOCOL", protocol)
-		config, err := loadLLMConfig()
-		want := "https://api.deepseek.com"
-		if protocol == "anthropic" {
-			want += "/anthropic"
-		}
-		if err != nil || config.apiKey != "fake-key" || config.baseURL != want || config.model != "deepseek-flash" || config.protocol != protocol {
-			t.Fatal("incorrect offline configuration defaults")
-		}
-	}
 }
 
 func echoRegistry() tools.Registry {
@@ -349,8 +135,6 @@ func TestWeatherArguments(t *testing.T) {
 		t.Fatal(got)
 	}
 }
-
-var demoOutput = regexp.MustCompile("^tiny-claw-go 启动\na\\.txt-[0-9a-f]{32}\nb\\.txt-[0-9a-f]{32}\nc\\.txt-[0-9a-f]{32}\n$")
 
 func TestReadObservation(t *testing.T) {
 	model := mockProvider{}
@@ -483,276 +267,6 @@ func TestDemoLifecycle(t *testing.T) {
 				t.Fatal("residue")
 			}
 		})
-	}
-}
-
-func TestWeatherBatch(t *testing.T) {
-	for _, demo := range []string{"1", "edit"} {
-		t.Run(demo, func(t *testing.T) { testWeatherBatch(t, demo) })
-	}
-}
-
-func testWeatherBatch(t *testing.T, demo string) {
-	binary := measuredCLI(t)
-	for _, protocol := range []string{"openai", "anthropic"} {
-		for _, bad := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/missingID=%t", protocol, bad), func(t *testing.T) {
-				dir := t.TempDir()
-				for file, value := range map[string]string{"hello.txt": "FORBIDDEN", "config.local.yaml": "LLM_API_KEY: fake-key"} {
-					if err := os.WriteFile(filepath.Join(dir, file), []byte(value), 0600); err != nil {
-						t.Fatal(err)
-					}
-				}
-				requests := 0
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					requests++
-					raw, err := io.ReadAll(r.Body)
-					if err != nil || bytes.Contains(raw, []byte("FORBIDDEN")) || bytes.Contains(raw, []byte("fake-key")) {
-						t.Error("unsafe request")
-					}
-					var body struct {
-						Tools    []map[string]any
-						Messages []map[string]any
-						Thinking struct{ Type string }
-					}
-					if json.Unmarshal(raw, &body) != nil || body.Thinking.Type != "disabled" {
-						t.Error("invalid request")
-					}
-					if len(body.Tools) != 1 {
-						t.Error("expected only weather")
-						return
-					}
-					tool := body.Tools[0]
-					if protocol == "openai" {
-						tool, _ = tool["function"].(map[string]any)
-					}
-					if tool["name"] != "get_weather" {
-						t.Error("unexpected tool")
-					}
-					w.Header().Set("Content-Type", "application/json")
-					if requests == 1 {
-						id := "G"
-						if bad {
-							id = ""
-						}
-						if protocol == "openai" {
-							fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"F","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"hello.txt\"}"}},{"id":"W","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"hello.txt\",\"content\":\"x\"}"}},{"id":"V","type":"function","function":{"name":"bash","arguments":"{\"command\":\"go version\"}"}},{"id":%q,"type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"北京\"}"}}]}}]}`, id)
-						} else {
-							fmt.Fprintf(w, `{"role":"assistant","content":[{"type":"tool_use","id":"F","name":"read_file","input":{"path":"hello.txt"}},{"type":"tool_use","id":"W","name":"write_file","input":{"path":"hello.txt","content":"x"}},{"type":"tool_use","id":"V","name":"bash","input":{"command":"go version"}},{"type":"tool_use","id":%q,"name":"get_weather","input":{"city":"北京"}}]}`, id)
-						}
-						return
-					}
-					msgs := body.Messages
-					last := msgs[len(msgs)-1]
-					if protocol == "openai" {
-						for i, id := range []string{"F", "W", "V"} {
-							prev := msgs[len(msgs)-4+i]
-							if prev["tool_call_id"] != id || prev["content"] != "unknown tool" {
-								t.Error("local tool available")
-							}
-						}
-						prev := msgs[len(msgs)-4]
-						if prev["role"] != "tool" || last["role"] != "tool" || prev["tool_call_id"] != "F" || last["tool_call_id"] != "G" || prev["content"] != "unknown tool" || last["content"] != "北京（模拟）：晴，25°C" {
-							t.Error("wrong tool messages")
-						}
-						fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
-					} else {
-						blocks := last["content"].([]any)
-						if last["role"] != "user" || len(blocks) != 4 {
-							t.Error("wrong grouping")
-							return
-						}
-						for i, id := range []string{"F", "W", "V", "G"} {
-							b := blocks[i].(map[string]any)
-							if b["type"] != "tool_result" || b["tool_use_id"] != id || b["content"].([]any)[0].(map[string]any)["text"] != []string{"unknown tool", "unknown tool", "unknown tool", "北京（模拟）：晴，25°C"}[i] {
-								t.Error("wrong observation")
-							}
-						}
-						fmt.Fprint(w, `{"role":"assistant","content":[{"type":"text","text":"ok"}]}`)
-					}
-				}))
-				cmd := exec.Command(binary)
-				cmd.Dir = dir
-				cov := t.TempDir()
-				cmd.Env = append(cliTestEnv(), "GOCOVERDIR="+cov, "CLAW_LOCAL_DEMO="+demo, "LLM_PROTOCOL="+protocol, "LLM_BASE_URL="+server.URL)
-				out, err := cmd.CombinedOutput()
-				server.Close()
-				checkLocalCounts(t, cov, 0, 0, 0)
-				if data, e := os.ReadFile(filepath.Join(dir, "hello.txt")); e != nil || string(data) != "FORBIDDEN" {
-					t.Fatal("target changed")
-				}
-				logs := string(out)
-				if strings.Contains(logs, "FORBIDDEN") || strings.Contains(logs, "fake-key") {
-					t.Fatal("leak")
-				}
-				if bad {
-					if err == nil || requests != 1 || strings.Contains(logs, "tool_seq=") {
-						t.Fatal("invalid batch dispatched")
-					}
-				} else if err != nil || requests != 2 || !strings.Contains(logs, `tool_seq=1 is_error=true`) || !strings.Contains(logs, `tool_seq=4 is_error=false`) || strings.Count(logs, `开始 "未知工具"`) != 3 || !strings.Contains(logs, `开始 "get_weather"`) {
-					t.Fatal("batch failed", err, requests)
-				}
-			})
-		}
-	}
-}
-
-func TestDemoCreationFailure(t *testing.T) {
-	binary := buildTestCLI(t)
-	dir := t.TempDir()
-	out, logs, err := runTestCLI(t, binary, "", []string{"TMPDIR=" + filepath.Join(dir, "missing")})
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) || exit.ExitCode() != 1 || out != "tiny-claw-go 启动\n" || strings.Contains(logs, dir) || strings.Contains(logs, "stage=") || !strings.Contains(logs, "cannot create demo workspace") {
-		t.Fatal("unexpected initialization result", err)
-	}
-	for _, args := range [][]string{nil, {"hello.txt"}, {""}} {
-		out, logs, err = runTestCLI(t, binary, "invalid: [", []string{"TMPDIR=" + dir, "LLM_PROTOCOL="}, args...)
-		if err != nil || strings.Count(logs, "stage=Action") != 2 || strings.Count(logs, "stage=Thinking") != 2 {
-			t.Fatal("offline retry", err)
-		}
-		if len(args) == 0 {
-			if !demoOutput.MatchString(out) {
-				t.Fatal("missing marker")
-			}
-		} else {
-			want := "tiny-claw-go 启动\n"
-			if args[0] != "" {
-				want += args[0] + "\n"
-			}
-			if !strings.Contains(logs, `开始 "echo"`) || out != want {
-				t.Fatal("wrong echo")
-			}
-		}
-		entries, err := os.ReadDir(dir)
-		if err != nil || len(entries) != 0 {
-			t.Fatal("workspace retained")
-		}
-	}
-}
-
-// Measure the actual CLI in a fresh coverage directory per invocation.
-// Positive controls also catch stale probes after source changes.
-func measuredCLI(t *testing.T) string {
-	t.Helper()
-	bin := filepath.Join(t.TempDir(), "claw")
-	cmd := exec.Command("go", "build", "-cover", "-covermode=atomic", "-coverpkg=.,github.com/stone/tiny-claw-go/internal/tools", "-o", bin, ".")
-	cmd.Env = cliTestEnv()
-	if b, err := cmd.CombinedOutput(); err != nil {
-		t.Fatal(err, string(b))
-	}
-	return bin
-}
-
-func checkLocalCounts(t *testing.T, dir string, read, local, edit int) {
-	t.Helper()
-	profile := filepath.Join(dir, "counts")
-	if b, err := exec.Command("go", "tool", "covdata", "textfmt", "-i="+dir, "-o="+profile).CombinedOutput(); err != nil {
-		t.Fatal(err, string(b))
-	}
-	data, err := os.ReadFile(profile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	counts := map[string]int{}
-	for _, block := range strings.Split(string(data), "\n") {
-		file, span, ok := strings.Cut(block, ":")
-		if !ok || file == "mode" {
-			continue
-		}
-		var line, col, end, last, stmts, n int
-		if _, err := fmt.Sscanf(span, "%d.%d,%d.%d %d %d", &line, &col, &end, &last, &stmts, &n); err != nil {
-			t.Fatal(err)
-		}
-		key := fmt.Sprintf("%s:%d", filepath.Base(file), line)
-		if _, ok := counts[key]; !ok {
-			counts[key] = n
-		}
-	}
-	for file, probes := range map[string]map[string]int{
-		"read_file.go":  {"func NewReadFileTool(": min(read, 1), "func (t *ReadFileTool) Execute(": read, "t.root.OpenFile(": read},
-		"edit_file.go":  {"func NewEditFileTool(": edit, "func (t *EditFileTool) Execute(": edit},
-		"write_file.go": {"func NewWriteFileTool(": local + edit, "func (t *WriteFileTool) Execute(": local + edit, "t.root.WriteFile(": local + edit},
-		"bash.go":       {"func NewBashToolWithRunner(": local + edit, "func (t *BashTool) ExecutePreview(": local, "func RunLocalBash(": local, "exec.CommandContext(": local, "func runCommand(": local},
-	} {
-		src, err := os.ReadFile(filepath.Join("../../internal/tools", file))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for probe, want := range probes {
-			prefix, _, ok := strings.Cut(string(src), probe)
-			if !ok {
-				t.Fatal("missing probe", probe)
-			}
-			key := fmt.Sprintf("%s:%d", file, 1+strings.Count(prefix, "\n"))
-			if n, found := counts[key]; !found || n != want {
-				t.Errorf("%s %s count=%d found=%t want=%d", key, probe, n, found, want)
-			}
-		}
-	}
-	t.Logf("checked read=%d write=%d bash execution=%d edit=%d", read, local+edit, local, edit)
-}
-
-func TestLocalEntry(t *testing.T) {
-	binary := measuredCLI(t)
-	for _, v := range []string{"", "0", "true", " 1", "1 ", "1", "edit"} {
-		for _, args := range [][]string{nil, {""}, {"a", "b"}} {
-			t.Run(fmt.Sprintf("switch=%q/argc=%d", v, len(args)), func(t *testing.T) {
-				dir := t.TempDir()
-				env := []string{"GOCOVERDIR=" + dir}
-				if v != "" {
-					env = append(env, "CLAW_LOCAL_DEMO="+v)
-				}
-				out, _, err := runTestCLI(t, binary, "", env, args...)
-				if err != nil {
-					t.Fatal(err)
-				}
-				switch {
-				case len(args) > 0:
-					checkLocalCounts(t, dir, 0, 0, 0)
-					want := "tiny-claw-go 启动\n"
-					if text := strings.Join(args, " "); text != "" {
-						want += text + "\n"
-					}
-					if out != want {
-						t.Fatal(out)
-					}
-				case v == "edit":
-					checkLocalCounts(t, dir, 1, 0, 1)
-					if out != "tiny-claw-go 启动\n"+expectedPorts {
-						t.Fatal(out)
-					}
-				case v == "1":
-					checkLocalCounts(t, dir, 1, 1, 0)
-				default:
-					checkLocalCounts(t, dir, 3, 0, 0)
-					if !demoOutput.MatchString(out) {
-						t.Fatal(out)
-					}
-				}
-			})
-		}
-	}
-	env := []string{"CLAW_LOCAL_DEMO=1"}
-	for _, p := range []string{"bad", "openai", "anthropic"} {
-		dir := t.TempDir()
-		out, _, err := runTestCLI(t, binary, "", append(env, "LLM_PROTOCOL="+p, "GOCOVERDIR="+dir))
-		if err == nil || out != "tiny-claw-go 启动\n" {
-			t.Fatal(out, err)
-		}
-		checkLocalCounts(t, dir, 0, 0, 0)
-	}
-	env = append(env, "GOCOVERDIR="+t.TempDir())
-	version, err := exec.Command("go", "version").Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var last string
-	for range 2 {
-		out, log, err := runTestCLI(t, binary, "", env)
-		if err != nil || out == last || !strings.HasSuffix(out, "版本 "+string(version)) || !regexp.MustCompile(`^tiny-claw-go 启动\n文件 demo/status.txt\n读回 status-[a-f0-9]{32}\n版本 `).MatchString(out) || strings.Count(log, "stage=Action") != 4 || strings.Contains(log, "Thinking") || strings.Count(log, "is_error=false") != 3 {
-			t.Fatal(out, log, err)
-		}
-		last = out
 	}
 }
 
@@ -1118,196 +632,6 @@ func TestLocalVersionDeliveryFailure(t *testing.T) {
 	}
 }
 
-func TestCLIWorkspacePrompt(t *testing.T) {
-	bin := buildTestCLI(t)
-	dir := t.TempDir()
-	const input = "say \"hello\"\nnext"
-	put := func(name, text string) {
-		t.Helper()
-		file := filepath.Join(dir, name)
-		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(file, []byte(text), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	put("AGENTS.md", "OUT")
-	put("config.local.yaml", "LLM_API_KEY: fake-key")
-	const base = "You are a helpful assistant. Use available tools when needed."
-	for _, lines := range []int{0, 200, 800} {
-		want := base
-		if lines > 0 {
-			put("workspace/AGENTS.md", "IN")
-			longBody := "A1 自动提交\r\n\r\n---\r\n" + strings.Repeat("    检查\r\n", lines) + "END-A"
-
-			put("workspace/.claw/skills/a/nested/SKILL.md", "---\nname: alpha\ndescription: second\n---\nB1")
-			put("workspace/.claw/skills/a-b/SKILL.md", "---\nname: zebra\ndescription: first\n---\n"+longBody)
-			want += "\n\nProject rules:\nIN\n\nSkill: zebra\nDescription: first\n" + longBody + "\n\nSkill: alpha\nDescription: second\nB1"
-		}
-		size := len(want) + len(input)
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if size > 3000 {
-				t.Error("over-budget prompt reached provider")
-				http.Error(w, "unexpected request", http.StatusBadRequest)
-				return
-			}
-			var body struct {
-				Messages []struct{ Role, Content string }
-				Tools    []struct{ Function struct{ Name string } }
-			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				t.Error(err)
-			}
-			m := body.Messages
-			if len(m) != 2 || m[0].Role != "system" || m[0].Content != want || m[1].Role != "user" || m[1].Content != input {
-				t.Errorf("messages: %#v", m)
-			}
-			if len(body.Tools) != 1 || body.Tools[0].Function.Name != "get_weather" {
-				t.Errorf("tools: %#v", body.Tools)
-			}
-			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"answer"}}]}`)
-		}))
-		cmd := exec.Command(bin, input)
-		cmd.Dir = dir
-		cmd.Env = append(cliTestEnv(), "LLM_PROTOCOL=openai", "LLM_BASE_URL="+server.URL)
-		out, err := cmd.CombinedOutput()
-		server.Close()
-		if size > 3000 {
-			msg := fmt.Sprintf("Action request byte budget exceeded (estimated=%d, limit=3000)", size)
-			if err == nil || !bytes.Contains(out, []byte(msg)) {
-				t.Fatalf("%v: %s", err, out)
-			}
-		} else if err != nil || !bytes.Contains(out, []byte("answer")) || bytes.Contains(out, []byte("tool_seq=")) {
-			t.Fatalf("%v: %s", err, out)
-		}
-		for _, marker := range []string{"自动提交", "A1", "END-A", "B1"} {
-			if bytes.Contains(out, []byte(marker)) {
-				t.Errorf("skill body marker %q leaked to terminal or logs", marker)
-			}
-		}
-		if lines == 0 {
-			if _, err := os.Stat(filepath.Join(dir, "workspace")); !os.IsNotExist(err) {
-				t.Fatal("missing workspace created")
-			}
-		}
-	}
-}
-
-func checkDemoIsolation(t *testing.T, bin, mode string) string {
-	t.Helper()
-	dir := t.TempDir()
-	for _, label := range []string{"workspace", "read-demo", "local-demo", "feishu-demo", "."} {
-		path := filepath.Join(dir, label)
-		if err := os.MkdirAll(path, 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(path, "AGENTS.md"), []byte("DECOY"), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	const marker = "PRIVATE-WORKSPACE-STON76"
-	tmp := filepath.Join(dir, marker)
-	if err := os.Mkdir(tmp, 0700); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(bin)
-	cmd.Dir = dir
-	cmd.Env = append(cliTestEnv(), "CLAW_LOCAL_DEMO="+mode, "TMPDIR="+tmp)
-	var logs bytes.Buffer
-	cmd.Stderr = &logs
-	out, err := cmd.Output()
-	if bytes.Contains(logs.Bytes(), []byte(marker)) || bytes.Contains(out, []byte(marker)) {
-		t.Fatalf("mode %q disclosed private workspace path", mode)
-	}
-	if err != nil || !strings.Contains(logs.String(), `work_dir="[redacted]"`) || strings.Contains(logs.String()+string(out), "DECOY") {
-		t.Fatalf("%v: %s %s", err, out, logs.String())
-	}
-	return string(out)
-}
-
-func TestTerminalDemoIsolation(t *testing.T) {
-	bin := buildTestCLI(t)
-	t.Run("default", func(t *testing.T) {
-		if out := checkDemoIsolation(t, bin, ""); !demoOutput.MatchString(out) {
-			t.Fatal(out)
-		}
-	})
-	t.Run("local", func(t *testing.T) { checkDemoIsolation(t, bin, "1") })
-}
-
-func TestCLIPlanMode(t *testing.T) {
-	for _, mode := range []string{"", "1"} {
-		t.Run("mode="+mode, func(t *testing.T) {
-			t.Chdir(t.TempDir())
-			if err := os.WriteFile("config.local.yaml", []byte("LLM_API_KEY: fake"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv("LLM_PROTOCOL", "openai")
-			t.Setenv("CLAW_PLAN_MODE", mode)
-			files := []string{"PLAN.md", "TODO.md"}
-			bodies := []string{"colors", "- [ ] generate"}
-			requests := 0
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var req struct {
-					Messages []struct{ Content string }
-					Tools    []struct{ Function struct{ Name string } }
-				}
-				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-					t.Error(err)
-					return
-				}
-				names := map[string]bool{}
-				for _, tool := range req.Tools {
-					names[tool.Function.Name] = true
-				}
-				enabled := mode == "1"
-				if !names["get_weather"] || strings.Contains(req.Messages[0].Content, "PLAN.md") != enabled {
-					t.Error(names, req.Messages)
-				}
-				for _, name := range []string{"read_file", "write_file", "edit_file", "spawn_subagent"} {
-					if names[name] != enabled {
-						t.Error(names)
-					}
-				}
-				i := requests
-				requests++
-				w.Header().Set("Content-Type", "application/json")
-				if enabled && i < len(files) {
-					if i == 1 && req.Messages[len(req.Messages)-1].Content != "PLAN.md" {
-						t.Error("missing plan result")
-					}
-					args, _ := json.Marshal(map[string]string{"path": files[i], "content": bodies[i]})
-					fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"create%d","type":"function","function":{"name":"write_file","arguments":%q}}]}}]}`, i, args)
-					return
-				}
-				fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"done"}}]}`)
-			}))
-			t.Setenv("LLM_BASE_URL", server.URL)
-			err := run(t.Context(), []string{"colors"})
-			server.Close()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if mode == "" {
-				if _, err := os.Stat("workspace"); !os.IsNotExist(err) || requests != 1 {
-					t.Fatal(err, requests)
-				}
-				return
-			}
-			if requests != 3 {
-				t.Fatal(requests)
-			}
-			for i, name := range files {
-				if got, err := os.ReadFile("workspace/" + name); err != nil || string(got) != bodies[i] {
-					t.Fatal(name, string(got), err)
-				}
-			}
-		})
-	}
-}
-
 func TestCLIUsage(t *testing.T) {
 	binary := buildTestCLI(t)
 	for _, tt := range []struct {
@@ -1325,7 +649,7 @@ func TestCLIUsage(t *testing.T) {
 				n++
 				w.Header().Set("Content-Type", "application/json")
 				if n == 1 {
-					fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"A","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"hidden-city\"}"}}]}}],"usage":{"prompt_tokens":100,"completion_tokens":20}}`)
+					fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"A","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"hidden-city\"}"}}]}}],"usage":{"prompt_tokens":100,"completion_tokens":20}}`)
 				} else if tt.fail {
 					http.Error(w, "hidden-failure", 400)
 				} else {
@@ -1333,10 +657,144 @@ func TestCLIUsage(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			out, logs, err := runTestCLI(t, binary, "LLM_API_KEY: hidden-key", []string{"LLM_PROTOCOL=openai", "LLM_BASE_URL=" + server.URL, "LLM_MODEL=" + tt.model}, "hidden-prompt")
-			if (err != nil) != tt.fail || (!tt.fail && out != "tiny-claw-go 启动\nanswer\n") || strings.Contains(logs, "hidden-") || strings.Count(logs, "latency=") != 2 || strings.Count(logs, "会话合计") != 1 || !strings.Contains(logs, tt.status) || !strings.Contains(logs, "会话合计 "+tt.total) {
+			out, logs, err := runTestCLI(t, binary, []string{"LLM_API_KEY=hidden-key", "LLM_PROTOCOL=openai", "LLM_BASE_URL=" + server.URL, "LLM_MODEL=" + tt.model}, "-prompt", "hidden-prompt")
+			if (err != nil) != tt.fail || (!tt.fail && out != "answer\n") || strings.Contains(logs, "hidden-") || strings.Count(logs, "latency=") != 2 || strings.Count(logs, "会话合计") != 1 || !strings.Contains(logs, tt.status) || !strings.Contains(logs, "会话合计 "+tt.total) {
 				t.Fatal(out, logs, err)
 			}
 		})
+	}
+}
+
+func TestCLIInvalidInputs(t *testing.T) {
+	bin := buildTestCLI(t)
+	for _, args := range [][]string{nil, {"-prompt", "   "}, {"-prompt", "x", "-dir", "missing"}, {"-prompt", "x", "-dir", bin}, {"-prompt", "x", "-session", " "}, {"-prompt", "x", "extra"}} {
+		out, logs, err := runTestCLI(t, bin, []string{"CLAW_LOCAL_DEMO=1"}, args...)
+		if err == nil || out != "" || strings.Contains(logs, "LLM_API_KEY") || (!strings.Contains(logs, "usage:") && !strings.Contains(logs, "workspace")) {
+			t.Fatal(args, err, logs)
+		}
+	}
+	for _, env := range [][]string{nil, {"LLM_API_KEY=secret", "LLM_PROTOCOL=anthropic"}, {"LLM_API_KEY=secret", "LLM_BASE_URL=http://invalid.example"}} {
+		out, logs, err := runTestCLI(t, bin, env, "-prompt", "x")
+		if err == nil || out != "" || !strings.Contains(logs, "LLM_") || strings.Contains(logs, "secret") {
+			t.Fatal(err, logs)
+		}
+	}
+}
+
+func TestCLIProtocols(t *testing.T) {
+	bin := buildTestCLI(t)
+	for _, protocol := range []string{"openai", "anthropic"} {
+		t.Run(protocol, func(t *testing.T) {
+			root := t.TempDir()
+			dir, id, prompt := root, "cli_default_session", "  summarize \"today\"\n "
+			args := []string{}
+			if protocol == "anthropic" {
+				dir, id, prompt = filepath.Join(root, "space here"), "custom", "列出项目依赖"
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				args = []string{"-dir", "space here", "-session", id}
+				put(t, root, "AGENTS.md", "OUTSIDE")
+			}
+			put(t, dir, "AGENTS.md", "INSIDE")
+			requests := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				var req struct {
+					Messages []struct {
+						Role    string
+						Content json.RawMessage
+					}
+					Tools  []json.RawMessage
+					System json.RawMessage
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				raw, _ := json.Marshal(req)
+				encoded, _ := json.Marshal(prompt)
+				if len(req.Tools) != 4 || !bytes.Contains(raw, []byte("PLAN.md")) || !bytes.Contains(raw, []byte("INSIDE")) || bytes.Contains(raw, []byte("OUTSIDE")) || bytes.Count(raw, encoded) != 1 {
+					t.Error("bad workspace or task")
+				}
+				for _, tool := range []string{"read_file", "write_file", "edit_file", "bash"} {
+					if !bytes.Contains(raw, []byte(tool)) {
+						t.Error(tool)
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if protocol == "anthropic" {
+					fmt.Fprint(w, `{"role":"assistant","content":[{"type":"text","text":"answer"}]}`)
+				} else {
+					fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"answer"}}]}`)
+				}
+			}))
+			cmd := exec.Command(bin, append(args, "-prompt", prompt)...)
+			cmd.Dir = root
+			cmd.Env = append(cliTestEnv(), "LLM_API_KEY=fake-key", "LLM_PROTOCOL="+protocol, "LLM_MODEL=custom", "LLM_BASE_URL="+server.URL)
+			var logs bytes.Buffer
+			cmd.Stderr = &logs
+			out, err := cmd.Output()
+			server.Close()
+			if err != nil || requests != 1 || string(out) != "answer\n" || strings.Contains(logs.String(), "fake-key") || strings.Contains(logs.String(), "INSIDE") {
+				t.Fatal(err, requests, string(out), logs.String())
+			}
+			checkTrace(t, dir, id, nil, nil, false)
+		})
+	}
+}
+
+func TestCLIWorkspaceBoundary(t *testing.T) {
+	bin := buildTestCLI(t)
+	root := t.TempDir()
+	dir := filepath.Join(root, "work")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	put(t, root, "private", "outside-marker")
+	if err := os.Symlink("../private", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	calls := []schema.ToolCall{
+		{ID: "1", Name: "read_file", Arguments: json.RawMessage(`{"path":"link"}`)},
+		{ID: "2", Name: "write_file", Arguments: json.RawMessage(`{"path":"../private","content":"changed"}`)},
+		{ID: "3", Name: "edit_file", Arguments: json.RawMessage(`{"path":"link","old_text":"marker","new_text":"changed"}`)},
+		{ID: "4", Name: "bash", Arguments: json.RawMessage(`{"command":"ls"}`)},
+	}
+	turn := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || bytes.Contains(body, []byte("outside-marker")) {
+			t.Error("outside content reached provider")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if turn == len(calls) {
+			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"stopped"}}]}`)
+			return
+		}
+		c := calls[turn]
+		turn++
+		fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":%q,"type":"function","function":{"name":%q,"arguments":%q}}]}}]}`, c.ID, c.Name, c.Arguments)
+	}))
+	out, logs, err := runTestCLI(t, bin, []string{"LLM_API_KEY=fake", "LLM_BASE_URL=" + server.URL}, "-dir", dir, "-prompt", "check workspace")
+	server.Close()
+	if err != nil || out != "stopped\n" || strings.Count(logs, "failed=true") != len(calls) || read(t, root, "private") != "outside-marker" {
+		t.Fatal(err, out, logs)
+	}
+}
+
+func TestDemoIsolation(t *testing.T) {
+	t.Chdir(t.TempDir())
+	put(t, ".", "AGENTS.md", "DECOY")
+	var out bytes.Buffer
+	if err := withDemo(demoFiles(), func(dir string, r tools.Registry) error {
+		agent := engine.NewAgentEngine(&mockProvider{}, r, dir, true, false)
+		return agent.Handle(t.Context(), terminalSession(dir), "read samples", &terminalReporter{out: &out, diagnostics: io.Discard})
+	}); err != nil || !regexp.MustCompile("^a\\.txt-[0-9a-f]{32}\\nb\\.txt-[0-9a-f]{32}\\nc\\.txt-[0-9a-f]{32}\\n$").MatchString(out.String()) {
+		t.Fatal(err, out.String())
+	}
+	out.Reset()
+	if err := runLocal(t.Context(), demoFiles(), versionOnly, &out); err != nil || !strings.Contains(out.String(), "版本 go version go") {
+		t.Fatal(err, out.String())
 	}
 }
