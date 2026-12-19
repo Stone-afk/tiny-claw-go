@@ -4,15 +4,11 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net"
-	"net/url"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 
 	"github.com/stone/tiny-claw-go/internal/eval"
@@ -61,50 +57,9 @@ func score(ctx context.Context, r eval.BenchmarkRunner, cases []eval.TestCase) i
 }
 
 func online() (eval.BenchmarkRunner, error) {
-	r := eval.BenchmarkRunner{Mode: "online", Model: strings.TrimSpace(os.Getenv("LLM_MODEL"))}
-	key := strings.TrimSpace(os.Getenv("LLM_API_KEY"))
-	if key == "" {
-		return r, errors.New("LLM_API_KEY is required")
+	name, newModel, err := provider.FromEnv()
+	if err != nil {
+		return eval.BenchmarkRunner{}, err
 	}
-	if r.Model == "" {
-		r.Model = "deepseek-flash"
-	}
-	protocol := strings.ToLower(strings.TrimSpace(os.Getenv("LLM_PROTOCOL")))
-	model := strings.ToLower(r.Model)
-	family := ""
-	switch {
-	case strings.HasPrefix(model, "claude-"):
-		family = "anthropic"
-	case strings.HasPrefix(model, "deepseek-"), strings.HasPrefix(model, "gpt-"):
-		family = "openai"
-	}
-	if protocol == "" {
-		protocol = family
-	}
-	if (protocol != "openai" && protocol != "anthropic") || (family != "" && protocol != family) {
-		return r, errors.New("set LLM_PROTOCOL to openai or anthropic matching LLM_MODEL")
-	}
-	base := strings.TrimSpace(os.Getenv("LLM_BASE_URL"))
-	if base == "" && strings.HasPrefix(model, "deepseek-") {
-		base = "https://api.deepseek.com"
-	}
-	u, err := url.Parse(base)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return r, errors.New("set LLM_BASE_URL to the selected service endpoint")
-	}
-	host := strings.ToLower(u.Hostname())
-	local := host == "localhost" || net.ParseIP(host).IsLoopback()
-	if u.Scheme != "https" && !(local && u.Scheme == "http") {
-		return r, errors.New("LLM_BASE_URL requires HTTPS except on loopback")
-	}
-	if (host == "api.anthropic.com" && protocol != "anthropic") || ((host == "api.openai.com" || host == "api.deepseek.com") && protocol != "openai") {
-		return r, errors.New("LLM_BASE_URL conflicts with LLM_PROTOCOL")
-	}
-	r.Factory = func(eval.TestCase) (provider.LLMProvider, error) {
-		if protocol == "anthropic" {
-			return provider.NewAnthropicProvider(key, base, r.Model), nil
-		}
-		return provider.NewOpenAIProvider(key, base, r.Model), nil
-	}
-	return r, nil
+	return eval.BenchmarkRunner{Mode: "online", Model: name, Factory: func(eval.TestCase) (provider.LLMProvider, error) { return newModel(), nil }}, nil
 }

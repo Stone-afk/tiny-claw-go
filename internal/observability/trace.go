@@ -2,6 +2,7 @@ package observability
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -104,13 +105,9 @@ func ExportTraceToFile(workDir string, run *Span) error {
 		return errors.New("open workspace")
 	}
 	defer root.Close()
-	const dir = ".claw/traces"
-	if err := root.MkdirAll(dir, 0700); err != nil {
-		return errors.New("create directory")
-	}
-	traces, err := root.OpenRoot(dir)
+	traces, err := openTraces(root)
 	if err != nil {
-		return errors.New("open directory")
+		return err
 	}
 	defer traces.Close()
 	for stamp := run.StartTime.UnixNano(); ; stamp++ {
@@ -135,4 +132,53 @@ func ExportTraceToFile(workDir string, run *Span) error {
 		}
 		return nil
 	}
+}
+
+func openTraces(root *os.Root) (*os.Root, error) {
+	const dir = ".claw/traces"
+	if err := root.MkdirAll(dir, 0700); err != nil {
+		return nil, errors.New("create directory")
+	}
+	traces, err := root.OpenRoot(dir)
+	if err != nil {
+		return nil, errors.New("open directory")
+	}
+	return traces, nil
+}
+
+// CheckWorkspace verifies both task writes and trace creation before a
+// billable request. A later export can still fail, e.g. if the disk fills.
+func CheckWorkspace(workDir string) error {
+	root, err := os.OpenRoot(workDir)
+	if err != nil {
+		return errors.New("cannot open workspace")
+	}
+	defer root.Close()
+	if !writable(root) {
+		return errors.New("workspace is not writable")
+	}
+	traces, err := openTraces(root)
+	if err != nil {
+		return fmt.Errorf("cannot prepare workspace traces: %w", err)
+	}
+	defer traces.Close()
+	if !writable(traces) {
+		return errors.New("workspace trace directory is not writable")
+	}
+	return nil
+}
+
+func writable(dir *os.Root) bool {
+	// Respect an explicitly read-only directory even under elevated privileges.
+	if info, err := dir.Stat("."); err != nil || info.Mode().Perm()&0222 == 0 {
+		return false
+	}
+	name := ".claw-check-" + rand.Text()
+	f, err := dir.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return false
+	}
+	_, writeErr := f.Write([]byte{0})
+	closeErr := f.Close()
+	return dir.Remove(name) == nil && writeErr == nil && closeErr == nil
 }
